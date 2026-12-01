@@ -8,6 +8,9 @@ const source = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'ut
 
 // —— 最小 React 桩：函数组件即时执行，useState 从脚本化的 state 队列读取 ——
 let stateQueue = [];
+let effectQueue = [];
+let intervalQueue = [];
+let intervalId = 0;
 const React = {
   createElement: (type, props, ...children) => {
     if (typeof type === 'function') return type({ ...(props ?? {}), children: children.flat(Infinity) });
@@ -15,7 +18,7 @@ const React = {
   },
   Fragment: Symbol('Fragment'),
   useState: () => { const v = stateQueue.shift(); return [v, () => {}]; },
-  useEffect: () => {},
+  useEffect: (fn) => { effectQueue.push(fn); },
   useCallback: (fn) => fn,
   useRef: (v) => ({ current: v }),
 };
@@ -31,7 +34,14 @@ globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) 
 
 const navigatorStub = { language: 'zh-CN' };
 new Function('window', 'document', 'navigator', 'fetch', 'setInterval', 'clearInterval', 'MutationObserver', 'setTimeout',
-  source)(globalThis.window, undefined, navigatorStub, globalThis.fetch, () => 0, () => {}, undefined, () => 0);
+  source)(globalThis.window, undefined, navigatorStub, globalThis.fetch, (fn, ms) => {
+    const id = ++intervalId;
+    intervalQueue.push({ id, fn, ms, cleared: false });
+    return id;
+  }, (id) => {
+    const timer = intervalQueue.find((item) => item.id === id);
+    if (timer) timer.cleared = true;
+  }, undefined, () => 0);
 
 const require = (name) => {
   if (name === 'react') return React;
@@ -97,13 +107,22 @@ const STATUS = {
   generatedAt: Date.now(),
 };
 
-function renderWith(panelMode, status = STATUS) {
+function renderWith(panelMode, status = STATUS, mine = true) {
   // Entry 的 useState 顺序：status, panel, anchor, mine
-  stateQueue = [status, panelMode, null, true];
-  return JSON.stringify(entry());
+  stateQueue = [status, panelMode, null, mine];
+  effectQueue = [];
+  const json = JSON.stringify(entry());
+  const effects = effectQueue;
+  effectQueue = [];
+  const cleanups = effects.map((fn) => fn()).filter((fn) => typeof fn === 'function');
+  return { json, cleanups };
 }
 
-const planJson = renderWith('plan');
+const flushInitialLoad = async () => {
+  for (let i = 0; i < 8; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+const planJson = renderWith('plan').json;
 assert.ok(planJson.includes('套餐剩余'), 'plan 面板标题为「套餐剩余」');
 assert.ok(planJson.includes('42.0%'), 'plan 面板显示剩余百分比（100-58）');
 assert.ok(planJson.includes('standard'), 'plan 面板显示等级');
@@ -115,7 +134,7 @@ assert.ok(planJson.includes('qtpf-login'), 'plan 面板常驻登录区块');
 assert.ok(planJson.includes('🔑 一键登录'), 'Cookie 有效时登录按钮仍显示');
 assert.ok(planJson.includes('登录完成即自动更新 Cookie'), '常态提示文案正确');
 
-const budgetJson = renderWith('budget');
+const budgetJson = renderWith('budget').json;
 // 负向断言只看面板本体（徽标 title 悬浮说明仍保留额度摘要，不属于面板）。
 const budgetPanel = budgetJson.slice(budgetJson.indexOf('qtpf-panel'));
 assert.ok(budgetJson.includes('Token Plan 权益'), 'budget 面板标题为「Token Plan 权益」');
@@ -142,14 +161,14 @@ assert.ok(!budgetPanel.includes('qtpf-big'), 'budget 面板不含剩余大数字
 const legacy = structuredClone(STATUS);
 delete legacy.equityCounts;
 legacy.paused = { any: false, reason: null, exhausted: [], until: null };
-const legacyJson = renderWith('budget', legacy);
+const legacyJson = renderWith('budget', legacy).json;
 assert.ok(legacyJson.includes('100 次/月'), '无计数时回退静态月配额');
 assert.ok(!legacyJson.includes('95/100次'), '无计数时不显示计算值');
 
 // lite 等级：8 项权益均不含，显示升级提示（断言只看面板本体；徽标 title 是计数摘要）。
 const lite = structuredClone(STATUS);
 lite.tier.specCode = 'lite';
-const liteJson = renderWith('budget', lite);
+const liteJson = renderWith('budget', lite).json;
 const litePanel = liteJson.slice(liteJson.indexOf('qtpf-panel'));
 assert.ok(liteJson.includes('Lite / Essential 套餐不含下列权益'), 'lite 等级显示升级提示');
 assert.ok(!litePanel.includes('95/100次'), 'lite 面板不列权益配额');
@@ -157,19 +176,19 @@ assert.ok(!litePanel.includes('95/100次'), 'lite 面板不列权益配额');
 // Cookie 失效（source=builtin）：登录按钮带失效提示。
 const stale = structuredClone(STATUS);
 stale.tier.source = 'builtin';
-const staleJson = renderWith('plan', stale);
+const staleJson = renderWith('plan', stale).json;
 assert.ok(staleJson.includes('控制台 Cookie 已失效'), '兜底等级显示失效提示');
 assert.ok(staleJson.includes('🔑 一键登录'), '失效时登录按钮可点');
 
 // 登录会话进行中：显示等待文案 + 取消，不显示登录按钮。
 const waitingStatus = structuredClone(STATUS);
 waitingStatus.relogin = { state: 'waiting', startedAt: Date.now() };
-const waitingJson = renderWith('plan', waitingStatus);
+const waitingJson = renderWith('plan', waitingStatus).json;
 assert.ok(waitingJson.includes('等待登录完成'), 'waiting 显示等待文案');
 assert.ok(waitingJson.includes('取消'), 'waiting 提供取消按钮');
 assert.ok(!waitingJson.includes('🔑 一键登录'), 'waiting 时不显示登录按钮');
 
-const closedJson = renderWith(null);
+const closedJson = renderWith(null).json;
 assert.ok(closedJson.includes('◔ 套餐剩余 42.0%'), '套餐徽标文案保留');
 assert.ok(closedJson.includes('⚠ 权益'), '权益徽标显示「⚠ 权益」（STATUS.paused.any=true 时橙色告警）');
 assert.ok(closedJson.includes('qtpf-badge paused'), '有权益耗尽时徽标带 paused 类（⚠ 橙色）');
@@ -178,7 +197,7 @@ assert.ok(!closedJson.includes('qtpf-panel'), '未点击时不渲染面板');
 // 未耗尽时徽标回到 ⚡ 形态。
 const calm = structuredClone(STATUS);
 calm.paused = { any: false, reason: null, exhausted: [], until: null };
-const calmJson = renderWith(null, calm);
+const calmJson = renderWith(null, calm).json;
 assert.ok(calmJson.includes('⚡ 权益'), '未耗尽时徽标显示「⚡ 权益」');
 
 // —— v0.5.0：每项权益的消耗来源标签 + 权益通道状态 ——
@@ -193,7 +212,7 @@ noKey.mcp = {
   host: 'https://dashscope.aliyuncs.com', credentialRef: 'BAILIAN_PAYG_API_KEY',
   servers: [{ service: 'TextGenerateImage', equityKeys: ['image_generation'], mounted: false }],
 };
-const noKeyJson = renderWith('budget', noKey);
+const noKeyJson = renderWith('budget', noKey).json;
 assert.ok(noKeyJson.includes('qtpf-src credits'), '缺 Key 时每行标「Credits」来源');
 assert.ok(!noKeyJson.includes('qtpf-src equity'), '缺 Key 时不得标绿「权益」');
 assert.ok(noKeyJson.includes('未配置百炼按量付费 Key'), '缺 Key 时面板给出明确原因');
@@ -214,7 +233,7 @@ connected.mcp = {
     { service: 'WebFetch', equityKeys: ['webfetch'], mounted: false, reason: '网页解析权益额度耗尽' },
   ],
 };
-const connectedJson = renderWith('budget', connected);
+const connectedJson = renderWith('budget', connected).json;
 assert.ok(connectedJson.includes('qtpf-src service'), 'MCP 连通且第一层有余量的项标「服务额度」');
 assert.ok(connectedJson.includes('qtpf-src credits'), '未接通的项仍标「Credits」');
 assert.ok(connectedJson.includes('权益通道'), '面板含「权益通道」状态行');
@@ -225,7 +244,7 @@ assert.ok(!connectedJson.includes('未配置百炼按量付费 Key'), '有 Key �
 // —— v0.6.0：两层额度并列 + 「当前扣减」标注 ——
 // 用户 2026-11-23 明确要求：只报第二层会让人看着「20/20 满格」以为调用没走通，
 // 实际钱扣在第一层「服务自带免费额度」。两层必须同时可见。
-const layersJson = renderWith('budget');
+const layersJson = renderWith('budget').json;
 const layersPanel = layersJson.slice(layersJson.indexOf('qtpf-panel'));
 assert.ok(layersPanel.includes('服务自带免费额度'), '面板含第一层小节标题');
 assert.ok(layersPanel.includes('Token Plan 附赠权益'), '面板含第二层小节标题');
@@ -257,7 +276,7 @@ assert.ok(planSegment.includes('qtpf-src paid'), '两层都耗尽的项仍在第
 const serviceOut = structuredClone(STATUS);
 serviceOut.serviceQuotas = SERVICE.map((row) => ({ ...row, used: row.quota, remaining: 0 }));
 serviceOut.chargeSources = Object.fromEntries(Object.keys(serviceOut.chargeSources).map((k) => [k, 'equity']));
-const serviceOutJson = renderWith('budget', serviceOut);
+const serviceOutJson = renderWith('budget', serviceOut).json;
 const serviceOutPanel = serviceOutJson.slice(serviceOutJson.indexOf('qtpf-panel'));
 assert.ok(serviceOutPanel.includes('qtpf-src equity'), '第一层耗尽后标「套餐权益」');
 assert.ok(serviceOutPanel.includes('现在扣的是套餐附赠权益'), '提示改为正在扣第二层');
@@ -273,7 +292,7 @@ servicePartial.serviceQuotas = SERVICE.map((row) => (
   row.key === 'image_generation' ? { ...row, used: row.quota, remaining: 0 } : row
 ));
 servicePartial.chargeSources = { ...servicePartial.chargeSources, image_generation: 'equity' };
-const partialJson = renderWith('budget', servicePartial);
+const partialJson = renderWith('budget', servicePartial).json;
 const partialPanel = partialJson.slice(partialJson.indexOf('qtpf-panel'));
 assert.ok(partialPanel.includes('服务自带免费额度'), '仍有余量时第一层小节保留');
 assert.ok(!partialPanel.includes('0/100张'), '用尽的图像行隐去');
@@ -287,7 +306,7 @@ noService.serviceQuotas = [];
 noService.serviceQuotasFetchedAt = null;
 delete noService.chargeSources;
 delete noService.chargeLayers;
-const noServiceJson = renderWith('budget', noService);
+const noServiceJson = renderWith('budget', noService).json;
 const noServicePanel = noServiceJson.slice(noServiceJson.indexOf('qtpf-panel'));
 assert.ok(noServicePanel.includes('服务自带额度暂不可用'), '第一层无数据时给出提示');
 assert.ok(noServicePanel.includes('14/20张'), '第一层缺失时第二层仍完整显示');
@@ -297,22 +316,22 @@ assert.ok(!noServicePanel.includes('当前扣减'), '两层都无判定依据时
 // 第一层已成功拉取但账号无试用项，或配置已关闭：隐去提示，不误报取数失败。
 const emptyFetched = structuredClone(noService);
 emptyFetched.serviceQuotasFetchedAt = Date.now();
-const emptyFetchedPanel = renderWith('budget', emptyFetched);
+const emptyFetchedPanel = renderWith('budget', emptyFetched).json;
 assert.ok(!emptyFetchedPanel.slice(emptyFetchedPanel.indexOf('qtpf-panel')).includes('服务自带额度暂不可用'), '已成功拉取且为空时不报暂不可用');
 const disabledService = structuredClone(noService);
 disabledService.serviceQuotasEnabled = false;
-const disabledPanel = renderWith('budget', disabledService);
+const disabledPanel = renderWith('budget', disabledService).json;
 assert.ok(!disabledPanel.slice(disabledPanel.indexOf('qtpf-panel')).includes('服务自带额度暂不可用'), '关闭第一层时不报暂不可用');
 
 // 宿主没有 mcpManager：说明原因，而不是静默什么都不显示（兼容 enabled:false 与真实 mcp.status() 的 enabled:true）。
 const noManager = structuredClone(STATUS);
 noManager.mcp = { enabled: false, reason: 'no-manager', servers: [] };
-const noManagerJson = renderWith('budget', noManager);
+const noManagerJson = renderWith('budget', noManager).json;
 assert.ok(noManagerJson.includes('宿主未提供 MCP 服务'), '无 mcpManager 时面板说明原因');
 
 const noManagerEnabled = structuredClone(STATUS);
 noManagerEnabled.mcp = { enabled: true, reason: 'no-manager', keyPresent: false, servers: [] };
-const noManagerEnabledJson = renderWith('budget', noManagerEnabled);
+const noManagerEnabledJson = renderWith('budget', noManagerEnabled).json;
 assert.ok(noManagerEnabledJson.includes('宿主未提供 MCP 服务'), 'enabled:true + reason:no-manager 也必须显示无 MCP 提示');
 assert.ok(!noManagerEnabledJson.includes('未配置百炼按量付费 Key'), 'no-manager 不得被 missing-key 遮盖');
 
@@ -320,7 +339,23 @@ assert.ok(!noManagerEnabledJson.includes('未配置百炼按量付费 Key'), 'no
 const staleService = structuredClone(noService);
 staleService.serviceQuotasFetchedAt = Date.now() - 3600_000;
 staleService.serviceQuotasFresh = false;
-const staleServicePanel = renderWith('budget', staleService);
+const staleServicePanel = renderWith('budget', staleService).json;
 assert.ok(staleServicePanel.slice(staleServicePanel.indexOf('qtpf-panel')).includes('服务自带额度暂不可用'), '快照过期时应提示暂不可用');
+
+// v0.7.7 轮询：保留首次加载；mine 时启动 30 秒轮询，非 mine 不启动且清理旧定时器。
+await (async () => {
+  const before = intervalQueue.length;
+  const own = renderWith('budget');
+  await flushInitialLoad();
+  const ownTimer = intervalQueue.at(-1);
+  assert.equal(intervalQueue.length, before + 1, 'mine 应新增一个轮询定时器');
+  assert.equal(ownTimer.ms, 30_000, '额度面板每 30 秒轮询');
+  for (const cleanup of own.cleanups) cleanup(); // React 在下次 effect 前先执行上次 cleanup
+  const foreign = renderWith('budget', STATUS, false);
+  assert.equal(intervalQueue.at(-1).cleared, true, '切换其他 provider 必须清理旧定时器');
+  assert.equal(intervalQueue.length, before + 1, '非 mine 不得新增轮询定时器');
+  assert.ok(!foreign.json.includes('qtpf-panel'), '切换其他 provider 应关闭面板且不再轮询');
+  for (const cleanup of [...own.cleanups, ...foreign.cleanups]) cleanup();
+})();
 
 console.log('client-smoke: 全部断言通过 ✔');

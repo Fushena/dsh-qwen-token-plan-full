@@ -160,6 +160,9 @@ export function apply(ctx, config = {}) {
   // 服务端权益调用预算：上限按 Token Plan 等级自动推导（网关 quota-config ÷ perCallCredits）。
   const budget = new HarnessBudget({ config, logger: ctx.logger });
 
+  // 会话 → 当前 provider 映射（由下方 session/event 观察器维护，同时供权益 MCP guard 做跨 provider 拦截）。
+  const sessionProviders = new WeakMap();
+
   // Harness 权益 MCP 通道：有百炼按量付费 Key 才挂（没 Key 挂了也是 401）。
   // 挂上后该能力从服务端内置工具手里接管过来 —— 内置工具走模型 API 只扣 Credits，
   // MCP 才真正消耗套餐单列的权益额度。额度耗尽自动摘除、内置工具回来（用户选定策略）。
@@ -168,6 +171,17 @@ export function apply(ctx, config = {}) {
     host: String(config.mcpHost || MCP_HOSTS.cn),
     mode: config.mcpEquity,
     budget, logger: ctx.logger, pluginName: name,
+    allowedProviders: watched,
+    providerOfExec: (exec) => {
+      const id = exec?.agent?.id;
+      if (typeof id !== "string" || id === "") return undefined;
+      // ToolExecution.agent 的公开契约只有 SessionId，不存在 exec.agent.session。
+      // sessions.get(id) 返回同一 live Session，可复用 request/header 的观察映射。
+      try {
+        const session = ctx.get?.("sessions")?.get?.(id);
+        return sessionProviders.get(session);
+      } catch { return undefined; }
+    },
   });
 
   let stopped = false;
@@ -431,7 +445,6 @@ export function apply(ctx, config = {}) {
   // 只计成功落定的 assistant/message（一次 = 一次 API 调用）；失败 attempt 不计（NO_ADAPTER 等根本没出门）。
   // 会话恢复/重放不发 session/event，不会重复计数；WeakMap 随会话对象回收，无泄漏。
   ctx.effect(() => {
-    const sessionProviders = new WeakMap();
     const providerOfMessage = (event) => {
       const stream = event?.data?.stream;
       if (!Array.isArray(stream)) return undefined;

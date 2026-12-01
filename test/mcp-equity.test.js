@@ -477,3 +477,56 @@ test('本地记账耗尽权益后，tools/result 立即刷新并摘除对应 MCP
   assert.ok(!mcp.mountedServices().includes('SpeechGenerateText'), 'ASR 补记耗尽后必须立即摘除');
   mcp.dispose();
 });
+
+test('跨 provider 执行隔离：真实 Agent id 定位线路，跨线路和未知线路均拒绝且不记账', async () => {
+  const recorded = [];
+  const budget = {
+    equityState: () => ({ key: 'search_pro', quota: 100, used: 0, remaining: 100, unit: '次', source: 'official' }),
+    record: (key, units) => recorded.push({ key, units }),
+  };
+  const host = makeHost({ key: 'sk-fixture' });
+
+  const providerById = new Map([
+    ['ark-session', 'ark-agent-plan'],
+    ['qwen-session', 'qwen-token-plan-full'],
+  ]);
+  const mcp = registerEquityMcp(host.ctx, {
+    budget,
+    allowedProviders: new Set(['qwen-token-plan-full', 'qwentokenplan']),
+    providerOfExec: (exec) => providerById.get(exec?.agent?.id),
+  });
+  await mcp.rearm();
+
+  // Agent 契约只有 id；非千问线路被拦截，且不扣百炼权益。
+  const guard = host.guards[0];
+  const denied = guard({
+    name: 'mcp__EnhancedSearch__search_pro',
+    callId: 'cross-1',
+    agent: { id: 'ark-session' },
+    arguments: { query: 'test' },
+  });
+  assert.ok(denied && typeof denied.reason === 'string' && denied.reason.includes('ark-agent-plan'));
+  assert.equal(recorded.length, 0, '跨线路被拦截不得扣减百炼权益');
+
+  // 不能识别线路时 fail-closed，防止旧宿主/热重载边界绕过额度隔离。
+  const unknown = guard({
+    name: 'mcp__EnhancedSearch__search_pro',
+    callId: 'unknown-1',
+    agent: { id: 'missing-session' },
+    arguments: { query: 'test' },
+  });
+  assert.ok(unknown && unknown.reason.includes('未知'));
+  assert.equal(recorded.length, 0, '未知线路不得放行或记账');
+
+  // 千问会话正常放行并记账。
+  const allowed = guard({
+    name: 'mcp__EnhancedSearch__search_pro',
+    callId: 'own-1',
+    agent: { id: 'qwen-session' },
+    arguments: { query: 'test' },
+  });
+  assert.equal(allowed, undefined);
+  assert.equal(recorded.length, 1);
+
+  mcp.dispose();
+});

@@ -133,7 +133,7 @@ dsh plugin --profile <profile> add link:/绝对路径/dsh-qwen-token-plan-full
 | `tierRefreshHours` | `1` | 等级/配额刷新周期（小时） |
 | `consoleCookieEnv` | `BAILIAN_CONSOLE_COOKIE` | 控制台 Cookie 的凭据名（~/.dsh/.env 或环境变量） |
 | `registerProvider` | `true` | `false` = 观察-only：不注册 adapter/provider（模型从选择器消失），面板/计数/媒体工具照常。徽标门控自 v0.4.0 起跟随 `watchedProviders`（宿主 status 下发），普通线路下也显示 |
-| `watchedProviders` | `["qwentokenplan"]` | 旁路观察名单：这些 provider 的调用也计入面板「本周期调用次数」（本插件 providerId 始终在内）；媒体工具门控同用此名单 |
+| `watchedProviders` | `["qwentokenplan"]` | 旁路观察名单：这些 provider 的调用也计入面板「本周期调用次数」（本插件 providerId 始终在内）；媒体工具门控与权益 MCP 执行许可同用此名单 |
 | `catalogFeed` | `true` | 目录补货：定期从普通线路自己的域名抓 /models，把新对话模型追加进 pi-ai 该线路的 models 配置 |
 | `feedProvider` | `qwentokenplan` | 补货目标：llm-pi-ai 里手工配的 provider 路由名 |
 | `feedReasoning` | `true` | 补货时是否翻译推理档位（reasoningEfforts + compat.thinkingFormat）；false 只补 id/name/容量/模态 |
@@ -340,9 +340,14 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 - **没配 Key 就整条通道不挂**：挂了也是 401，只会给模型塞一堆用不了的工具、给日志刷错误。
   此时面板每行标「Credits」并提示去哪配 Key。
 - 记账走 `tools.guard`：派发前乐观 +1（guard 拿不到成功与否），真实口径由控制台回源对齐。
-  guard 收到的 `exec` 形状是 `{ name, callId, arguments, signal, … }`（宿主
-  `dsh-tools/lib/pipeline.js` 的 `createExecution`），**没有 `exec.tool`**；按权益键记账，
-  七个键在 `TOOL_TO_EQUITY` 里都有自映射（`tts`/`asr` 没有内置工具类型，只能走这条路）。
+  guard 收到的 `exec` 形状是 `{ name, callId, arguments, agent: { id }, signal, … }`（宿主
+  `dsh-tools/lib/pipeline.js` 的 `createExecution`），**没有 `exec.tool`，也没有 `exec.agent.session`**；
+  按权益键记账，七个键在 `TOOL_TO_EQUITY` 里都有自映射（`tts`/`asr` 没有内置工具类型，只能走这条路）。
+- **跨 provider 执行隔离（v0.7.7 起）**：通过 `exec.agent.id` 在 `sessions.get(id)` 定位真实会话，
+  只有 `watchedProviders` 中的线路允许调用；非千问及无法定位的线路一律拒绝且不记账。宿主的
+  MCP 工具是全局注册的，**其他线路仍可能收到工具 schema**，本版本不承诺隐藏 schema。
+- **额度面板轮询（v0.7.7 起）**：打开面板总会先加载一次；仅当面板归属当前 provider 时每 30 秒
+  自动刷新，切换其他 provider 后停止轮询，登录等待的独立轮询不受影响。
 - **Token Plan 权益满格不代表没走通**：官方抵扣顺序是先扣「服务自带免费额度」，
   那一层用完才动 Token Plan 附赠权益（见下一节）。另外阿里云按量付费出账有 1–3 小时延迟
   （[官方说明](https://www.alibabacloud.com/help/zh/user-center/bill-solution-troubleshooting-manual-for-common-consumer-bill-questions)）。
@@ -446,6 +451,11 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.7（2026-12-01，MCP 执行隔离与面板轮询修复）
+
+- `index.js` / `lib/mcp-equity.js`：通过真实 `ToolExecution.agent.id` 和 `sessions.get(id)` 定位线路；非千问及未知线路的权益 MCP 调用均拒绝且不记账。移除无效的 `llm/stream` 原地改写：LOOP 请求深冻结，宿主仍把原请求交给适配器；全局 MCP 工具 schema 可能仍对其他线路可见，本版本保证的是执行隔离。
+- `lib/client.js`：额度面板保留打开时的首次加载，仅归属当前 provider 时每 30 秒轮询；切到其他线路停止，登录等待的独立轮询保持不变。
 
 ## v0.7.6（2026-11-26，发布后复核收口）
 
