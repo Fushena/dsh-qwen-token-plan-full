@@ -452,6 +452,15 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
 
+## v0.7.9（2026-12-15，动态目录快照持久化、官方文档规格解析与新模型自动适配）
+
+- **修复 `deepseek-v4.1-flash-1214` 等新模型上下文误判为 163K 的根因**：
+  - `lib/catalog.js`：新增 `extractBailianDocSpecs()` 零 token 解析阿里云百炼官方文档（`text-generation-model` / `deepseek-api` / `models`），自动提取新模型的真实上下文窗口（如 `deepseek-v4.1-flash-1214` 的 **1M 上下文**与 `393,216` 最大输出）、视觉多模态输入与思考能力；同时新增 `baseModelKey()` + 同系列基座模型继承（离线时带日期新快照也能自动继承 `deepseek-v4.1-flash` 的 1M 规格，不再回退到老 V4 Pro 的 `163840`）。
+  - `lib/catalog.js`：扩展 `NON_CHAT_PATTERNS`（新增 `happywan` / `happyoyster` / `tripo`）并结合百炼模型总览页卡片动态识别视频/图像/语音等非对话模型，避免非对话新模型混入对话列表并浪费探测额度；同步升级新发现 GLM（`glm-5.4` 等）与 Kimi/MiniMax 家族的默认规格。
+- **动态目录快照持久化（与 `dsh-ark-agent-plan` 对齐）**：
+  - `lib/catalog.js` / `lib/capability-probe.js` / `index.js`：每次目录刷新后将最新模型清单与完整能力探测缓存原子落盘至 `~/.dsh/.qwen-token-plan-catalog-cache.json`（`0600` 权限）；重启优先直接从动态快照启动，跨重启复用未过期的探测缓存，避免重复发起 11 次付费探测请求；损坏时优雅回退内置种子。
+  - `lib/catalog-feed.js`：回填条件扩展支持「官方文档」规格，先前按保守值补货到 `pi-ai` 的新模型在获得 1M 官方规格后可自动回填修正。
+
 ## v0.7.8（2026-12-15，DSH 0.3.0 全面适配、新版控制台域名与深度审计修复）
 
 - **DSH 0.3.0 兼容适配**：

@@ -1,7 +1,7 @@
 import z from "@deepseek-ai/schemastery";
 import { RetryPolicySchema } from "@deepseek-ai/dsh-llm";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
-import { DynamicCatalog } from "./lib/catalog.js";
+import { DynamicCatalog, DEFAULT_DOC_SOURCES, defaultCatalogCachePath } from "./lib/catalog.js";
 import { CatalogFeed } from "./lib/catalog-feed.js";
 import { QwenTokenPlanAdapter } from "./lib/adapter.js";
 import { registerMediaTools } from "./lib/media-tools.js";
@@ -157,6 +157,8 @@ export function apply(ctx, config = {}) {
   const catalog = new DynamicCatalog({
     ctx, modelsUrl: route.modelsUrl, apiKeyEnv, pluginName: name, overrides, excludes, logger: ctx.logger,
     fetchImpl: proxyFetch,
+    cacheFile: defaultCatalogCachePath(),
+    docSources: DEFAULT_DOC_SOURCES,
   });
 
   // 服务端权益调用预算：上限按 Token Plan 等级自动推导（网关 quota-config ÷ perCallCredits）。

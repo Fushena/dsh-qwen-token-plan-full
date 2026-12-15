@@ -1127,3 +1127,138 @@ test("DSH 0.3.0-rc.2 适配与深度审计回归：timer 释放、PTC schema、o
     restoreHome();
   }
 });
+
+test("动态目录快照与自动适配：deepseek-v4.1-flash-1214 1M 上下文、官方文档解析、非对话模型过滤、持久化跨重启零重探", async () => {
+  const { DynamicCatalog, extractBailianDocSpecs, parseTokenCount, baseModelKey } = await import("../lib/catalog.js");
+  clearProbeCache();
+
+  // 1) baseModelKey 与 parseTokenCount 规则
+  assert.equal(baseModelKey("deepseek-v4.1-flash-1214"), "deepseek-v4.1-flash");
+  assert.equal(baseModelKey("deepseek-v4-1-flash-261017"), "deepseek-v4.1-flash");
+  assert.equal(baseModelKey("MiniMax/MiniMax-M4"), "minimax-m4");
+  assert.equal(parseTokenCount("1M"), 1_000_000);
+  assert.equal(parseTokenCount("256k"), 262_144);
+  assert.equal(parseTokenCount("131,072 (非思考); 262,144（思考+输出）"), 262_144);
+  assert.equal(parseTokenCount("共 393,216"), 393_216);
+
+  // 2) extractBailianDocSpecs 从官方文档 HTML 表格与模型卡片提取规格与非对话模型
+  const sampleHtml = `
+    <table>
+      <tr><th>模型 ID</th><th>上下文</th><th>思考模式</th><th>内置工具</th></tr>
+      <tr><td>deepseek-v4.1-flash-1214</td><td>1M</td><td>支持</td><td>支持</td></tr>
+      <tr><td>deepseek-v5-pro</td><td>2M</td><td>支持</td><td>不支持</td></tr>
+      <tr><td>glm-5.4</td><td>1M</td><td>支持</td><td>不支持</td></tr>
+    </table>
+    <table>
+      <tr><th>模型</th><th>max_tokens</th></tr>
+      <tr><td>deepseek-v4.1-flash-1214</td><td>393,216</td></tr>
+    </table>
+    <a class="adoc-help-center-card"><strong class="adoc-help-center-card-title">happywan</strong><div class="adoc-help-center-card-body"><p>视频生成</p></div></a>
+    <a class="adoc-help-center-card"><strong class="adoc-help-center-card-title">mystery-video-gen</strong><div class="adoc-help-center-card-body"><p>视频生成</p></div></a>
+    <a class="adoc-help-center-card"><strong class="adoc-help-center-card-title">qwen4-max</strong><div class="adoc-help-center-card-body"><p>视觉理解</p></div></a>
+  `;
+  const parsed = extractBailianDocSpecs(sampleHtml);
+  assert.equal(parsed.exact.get("deepseek-v4.1-flash-1214")?.contextWindow, 1_000_000);
+  assert.equal(parsed.exact.get("deepseek-v4.1-flash-1214")?.maxTokens, 393_216);
+  assert.equal(parsed.exact.get("deepseek-v5-pro")?.contextWindow, 2_000_000);
+  assert.equal(parsed.nonChatIds.has("happywan"), true);
+  assert.equal(parsed.nonChatIds.has("mystery-video-gen"), true);
+  assert.equal(parsed.nonChatIds.has("qwen4-max"), false);
+
+  // 3) 即使完全离线（无 docSources），deepseek-v4.1-flash-1214 通过同系继承也不得退回 163k
+  const ctx = { get: (n) => (n === "credentials" ? { resolve: async () => ({ value: "sk-test" }) } : undefined) };
+  const offlineCatalog = new DynamicCatalog({
+    ctx,
+    modelsUrl: "https://example.invalid/compatible-mode/v1/models",
+    apiKeyEnv: "K",
+    pluginName: "test",
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/models")) {
+        return Response.json({ data: [{ id: "deepseek-v4.1-flash-1214" }, { id: "happywan" }, { id: "glm-5.4" }] });
+      }
+      return new Response('data: {"type":"response.output_text.delta","delta":"hi"}\n\n', { status: 200 });
+    },
+  });
+  await offlineCatalog.refresh();
+  const offlineDs = offlineCatalog.find("deepseek-v4.1-flash-1214");
+  assert.equal(offlineDs?.contextWindow, 1_000_000, "离线同系继承时 deepseek-v4.1-flash-1214 必须为 1M 上下文");
+  assert.equal(offlineCatalog.find("happywan"), undefined, "happywan 视频模型不得进入对话目录");
+  assert.equal(offlineCatalog.find("glm-5.4")?.maxTokens, 131_072);
+
+  // 4) 带 docSources + cacheFile：新模型精确适配、动态过滤非对话模型、0600 落盘、重启后零重探
+  clearProbeCache();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qwen-dyn-cache-"));
+  const cacheFile = path.join(tmpDir, "catalog-cache.json");
+  try {
+    let probeCalls = 0;
+    const makeFetch = () => async (url) => {
+      const u = String(url);
+      if (u.includes("docs.example.invalid")) return new Response(sampleHtml, { status: 200 });
+      if (u.endsWith("/models")) {
+        return Response.json({
+          data: [
+            { id: "deepseek-v4.1-flash-1214" },
+            { id: "deepseek-v5-pro" },
+            { id: "glm-5.4" },
+            { id: "happywan" },
+            { id: "mystery-video-gen" },
+          ],
+        });
+      }
+      probeCalls += 1;
+      return new Response('data: {"type":"response.output_text.delta","delta":"hi"}\n\n', { status: 200 });
+    };
+    const cat1 = new DynamicCatalog({
+      ctx,
+      modelsUrl: "https://example.invalid/compatible-mode/v1/models",
+      apiKeyEnv: "K",
+      pluginName: "test",
+      cacheFile,
+      docSources: ["https://docs.example.invalid/models"],
+      fetchImpl: makeFetch(),
+    });
+    assert.equal(cat1.source, "builtin");
+    await cat1.refresh();
+    assert.equal(cat1.source, "live");
+    assert.equal(cat1.find("deepseek-v4.1-flash-1214")?.contextWindow, 1_000_000);
+    assert.equal(cat1.find("deepseek-v4.1-flash-1214")?.maxTokens, 393_216);
+    assert.deepEqual(cat1.find("deepseek-v4.1-flash-1214")?.input, ["text", "image"]);
+    assert.equal(cat1.find("deepseek-v5-pro")?.contextWindow, 2_000_000, "全新未见模型应自动吃官方文档 2M 上下文");
+    assert.equal(cat1.find("mystery-video-gen"), undefined, "官方文档卡片标注视频生成的未知新模型应被动态过滤");
+    assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600, "动态目录快照权限必须为 0600");
+    assert.ok(probeCalls > 0, "首次发现新模型应执行能力探测");
+
+    // 模拟进程重启：清内存探测缓存，重建 DynamicCatalog
+    clearProbeCache();
+    probeCalls = 0;
+    const cat2 = new DynamicCatalog({
+      ctx,
+      modelsUrl: "https://example.invalid/compatible-mode/v1/models",
+      apiKeyEnv: "K",
+      pluginName: "test",
+      cacheFile,
+      docSources: ["https://docs.example.invalid/models"],
+      fetchImpl: makeFetch(),
+    });
+    assert.equal(cat2.source, "cache", "重启后未刷新前必须从动态快照直接启动");
+    assert.equal(cat2.find("deepseek-v4.1-flash-1214")?.contextWindow, 1_000_000);
+    assert.equal(cat2.find("deepseek-v5-pro")?.contextWindow, 2_000_000);
+    await cat2.refresh();
+    assert.equal(probeCalls, 0, "从动态快照恢复的探测缓存有效时，重启后刷新不得重复发起付费探测");
+
+    // 损坏快照文件应优雅回退内置种子
+    const badCache = path.join(tmpDir, "bad.json");
+    fs.writeFileSync(badCache, "{broken", { mode: 0o600 });
+    const catBad = new DynamicCatalog({
+      ctx,
+      modelsUrl: "https://example.invalid/compatible-mode/v1/models",
+      apiKeyEnv: "K",
+      pluginName: "test",
+      cacheFile: badCache,
+    });
+    assert.equal(catBad.source, "builtin");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearProbeCache();
+  }
+});

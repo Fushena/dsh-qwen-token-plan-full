@@ -8,6 +8,7 @@ import { iterateSse, responsesToDshChunks } from '../lib/responses-sse.js';
 import { streamFailureCode, httpFailure } from '../lib/errors.js';
 import { chatToDshChunks } from '../lib/chat.js';
 import { detectSite, SITE_ENDPOINTS } from '../lib/site.js';
+import { isolateHome } from './home.mjs';
 
 const enc = new TextEncoder();
 const sseBody = (text) => new ReadableStream({ start(c) { c.enqueue(enc.encode(text)); c.close(); } });
@@ -249,7 +250,7 @@ function fakeCtx(home) {
 test('启动期断网导致的判定失败不被固化：冷却期满后重判并切到 intl', { timeout: 20_000 }, async () => {
   // 旧实现 siteTask ??= detectOnce() 把失败一起缓存 → 国际站 key 永久钉在国内站，
   // 每轮 AUTH 401（不可重试），只能重启进程。实测恢复后重探次数 0。
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qtpf-site-'));
+  const { home, restore } = isolateHome('qtpf-site-');
   const prevFetch = globalThis.fetch;
   const realNow = Date.now;
   let phase = 'startup-broken';
@@ -286,14 +287,14 @@ test('启动期断网导致的判定失败不被固化：冷却期满后重判�
     for (const cleanup of cleanups.reverse()) { try { cleanup?.(); } catch { /* best effort */ } }
     globalThis.fetch = prevFetch;
     Date.now = realNow;
-    fs.rmSync(home, { recursive: true, force: true });
+    restore();
   }
 });
 
 test('面板手动刷新绕过重试冷却：用户点刷新就是要立刻重试', { timeout: 20_000 }, async () => {
   // 冷却是给自动路径用的（断网时别每轮白等探测预算）。用户手动点「刷新」时若还被冷却挡着，
   // 就得干等 30s 才有效果 —— 那是把自愈入口也一起关掉了。
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qtpf-force-'));
+  const { home, restore } = isolateHome('qtpf-force-');
   const prevFetch = globalThis.fetch;
   let broken = true;
   let probes = 0;
@@ -359,7 +360,7 @@ test('面板手动刷新绕过重试冷却：用户点刷新就是要立刻重�
   } finally {
     for (const cleanup of cleanups.reverse()) { try { cleanup?.(); } catch { /* best effort */ } }
     globalThis.fetch = prevFetch;
-    fs.rmSync(home, { recursive: true, force: true });
+    restore();
   }
 });
 
@@ -368,7 +369,7 @@ test('面板手动刷新绕过重试冷却：用户点刷新就是要立刻重�
 test('面板刷新不被能力探测拖死：探测慢时先回状态，探测转后台继续', async () => {
   // 前端 fetch 有 45s 上限，探测预算 180s。让一个点击同步等最长 3 分钟的付费生成，
   // 用户只会等到前端超时报错、后台还在花钱。前台必须短窗返回，且**不取消**在跑的探测。
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qtpf-fg-'));
+  const { home, restore } = isolateHome('qtpf-fg-');
   const prevFetch = globalThis.fetch;
   const routes = [];
   let cancelled = 0;
@@ -420,7 +421,7 @@ test('面板刷新不被能力探测拖死：探测慢时先回状态，探测�
   } finally {
     for (const c of cleanups.reverse()) { try { if (typeof c === 'function') c(); } catch { /* best effort */ } }
     globalThis.fetch = prevFetch;
-    fs.rmSync(home, { recursive: true, force: true });
+    restore();
   }
 });
 
