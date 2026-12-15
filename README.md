@@ -1,9 +1,9 @@
 # dsh-qwen-token-plan-full
 
-**千问 Token Plan 全能版 · Qwen Token Plan Full-Routing Plugin for DeepSeek Harness (DSH 0.2.x)**
+**千问 Token Plan 全能版 · Qwen Token Plan Full-Routing Plugin for DeepSeek Harness (DSH 0.2.x / 0.3.x)**
 
 [![Release](https://img.shields.io/github/v/release/Fushena/dsh-qwen-token-plan-full?style=flat-square)](https://github.com/Fushena/dsh-qwen-token-plan-full/releases)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-blue?style=flat-square)](#前置条件与平台支持--prerequisites)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x%20%7C%200.3.x-blue?style=flat-square)](#前置条件与平台支持--prerequisites)
 [![License](https://img.shields.io/github/license/Fushena/dsh-qwen-token-plan-full?style=flat-square)](./LICENSE)
 
 ---
@@ -451,6 +451,21 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.8（2026-12-15，DSH 0.3.0 全面适配、新版控制台域名与深度审计修复）
+
+- **DSH 0.3.0 兼容适配**：
+  - `package.json`：声明 `engines.dsh: ">=0.2.1-rc.5 <0.4.0-0"` 与兼容 `cordis 4.2` / `schemastery 3.20` / `dsh-llm` / `dsh-credentials 0.3.x` 的 `peerDependencies`。
+  - `lib/apikey.js`：适配 `dsh-llm 0.3` 移除 `assertUsableApiKey` 的变更，改用 `dsh-credentials` 的 `normalizeApiKey` + `INVALID_CREDENTIAL_CODE`，并校验凭据引用名防未捕获 `TypeError`。
+  - `lib/media-tools.js` / `lib/mcp-equity.js` / `index.js`：适配 `dsh-tools 0.3` 移除 `register(tool, { when })` 与 `tools.definitions()` 的变更——媒体工具改用 `tools.include(registry)` 按 `scope.model.current()?.provider` 隔离，`mcp.callTool` 改用 `tools.visible()` / `tools.getAll()`（兼容原生与 PTC 模式）；移除 PTC 不支持的 `minimum`/`maximum` 参数关键字防止签名退化为 `unknown`。
+  - `lib/content.js` / `lib/chat.js`：遵守 DSH 0.3 `ImageBlock.offloaded` 契约（卸载图片投影为文本占位）并显式处理 `developer` 消息。
+  - `lib/catalog-feed.js`：同步支持 DSH 0.3 独立 `@deepseek-ai/dsh-llm-pi-ai/provider` 配置行补货。
+  - `lib/route-guard.js`：适配 DSH 0.3 HTTPS/TLS 监听协议（`server.protocol` / `req.socket.encrypted`）。
+  - `index.js`：目录变更改发公开 `llm/models-updated` 事件；`session/event` 观察器优先读 `event.data.message.source.provider`（热重载后所有适配器均可正常计数）；`providerOfExec` 优先读 `exec.agent.model.current()?.provider`。
+- **关键缺陷与优化修复**：
+  - `lib/gateway.js` / `lib/bridge-client.js`：同步新版控制台地址 `/home/analytics/token-plan/individual` 与 `platform.qianwenai.com` 标签匹配，并在 Cookie 过滤中排除 `platform.qianwenai.com` host-only Cookie 避免遮蔽网关 Cookie；合并重复实例额度、共享 `fetchSecToken` 减少冗余请求、非 JSON 登录重定向归类为 Cookie 失效。
+  - `lib/mcp-equity.js` / `lib/media-tools.js`：修复冷启动 `mcpManager` 轮询调用不存在的 `timer.clearInterval` 导致 2 秒定时器永不停止的泄漏；增加按服务在途调用计数与跨通道共享预留额度，避免并发调用期间过早 `unmount` 掐断在途请求；校验 `mcpHost` 必须为 `https:`；媒体下载兼容 `Content-Encoding` 压缩响应并加 POSIX short-write 循环写出；模型 API 生图与视频下载补齐 `aliyuncs` https 升级与网络瞬断容错。
+  - `index.js` / `lib/relogin.js` / `lib/budget.js` / `lib/capability-probe.js` / `lib/catalog.js` / `lib/client.js` / `lib/site.js` / `lib/proxy.js` / `lib/timeout.js`：修复热换 Key 后旧代际 `detectOnce()` 晚到覆写站点竞态；统一 `resolveCookie` 与 `relogin.js` 凭据优先级；修复 `budget.js` 损坏负数 `periodAnchor` 死循环风险（改 `O(1)` 滚窗）及连续第二次 `setTierFallback` 清空 `planUsagePercent`；修复 `capability-probe` 混淆 keepalive 与流内错误及缓存未按端点隔离；`client.js` 按 `generatedAt` 防慢 `POST /refresh` 被后台 `GET /status` 丢弃并清理卸载定时器；`site.js` 落定即取消失败侧探测；`undici` 优先从 DSH 运行时解析。
 
 ## v0.7.7（2026-12-01，MCP 执行隔离与面板轮询修复）
 

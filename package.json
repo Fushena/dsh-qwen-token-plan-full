@@ -1,6 +1,6 @@
 {
   "name": "dsh-qwen-token-plan-full",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "description": "Qwen Token Plan 全能路由：动态模型目录 + Responses/Chat 双协议 + 服务端内置工具（等级自动上限） + 百炼 MCP 权益通道（真扣权益额度） + 两层免费额度面板与当前扣减层 + 图片/语音/视频生成（语音自动落盘给文件）",
   "type": "module",
   "main": "index.js",
@@ -32,11 +32,14 @@
       ]
     }
   },
+  "engines": {
+    "dsh": ">=0.2.1-rc.5 <0.4.0-0"
+  },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1 || ^4.0.2 || ^4.1.0",
-    "@deepseek-ai/dsh-llm": "^0.2.1-rc.5 || ^0.2.2-rc.1",
-    "@deepseek-ai/dsh-credentials": "^0.2.1-rc.5 || ^0.2.2-rc.1",
-    "@deepseek-ai/schemastery": "~3.18.5 || ~3.19.0"
+    "@deepseek-ai/cordis": ">=4.0.1 <5.0.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.5 <0.4.0-0",
+    "@deepseek-ai/dsh-credentials": ">=0.2.1-rc.5 <0.4.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.5 <4.0.0"
   },
   "scripts": {
     "test": "node test/run.mjs"

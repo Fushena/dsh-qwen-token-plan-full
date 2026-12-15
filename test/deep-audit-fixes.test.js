@@ -252,9 +252,13 @@ test("Q-H1 & Medium bridge-client: strict cookie filtering and exact console tab
     { id: null, url: "https://platform-home.qianwenai.com/analytics" },
   ]), null);
   assert.equal(matchConsoleTab([
-    { id: 1, url: "https://platform-home.qianwenai.com.evil.example/analytics" },
-    { id: 42, url: "https://platform-home.qianwenai.com/analytics/token-plan/individual" },
+    { id: 1, url: "https://platform-home.qianwenai.com.evil.example/home/analytics" },
+    { id: 42, url: "https://platform-home.qianwenai.com/home/analytics/token-plan/individual" },
   ]), 42);
+  assert.equal(matchConsoleTab([
+    { id: 1, url: "https://platform.qianwenai.com.evil.example/home/analytics" },
+    { id: 43, url: "https://platform.qianwenai.com/home/analytics/token-plan/individual" },
+  ]), 43);
 });
 
 // ---------------------------------------------------------------------------
@@ -508,6 +512,7 @@ test("Q-H7 & Medium mcp-equity: guard denies over-quota, L1 keeps service mounte
   let resolveSlow;
   let keyVal = null;
   const registered = new Map();
+  const resultListeners = [];
   const ctx = {
     get(name) {
       if (name === "mcpManager") {
@@ -531,7 +536,10 @@ test("Q-H7 & Medium mcp-equity: guard denies over-quota, L1 keeps service mounte
       }
       return undefined;
     },
-    on: () => () => {},
+    on(event, fn) {
+      if (event === "tools/result") resultListeners.push(fn);
+      return () => {};
+    },
   };
   const state = { l1: { tts: 10 }, l2: { tts: 0, search_pro: 1 } };
   const budget = {
@@ -563,12 +571,16 @@ test("Q-H7 & Medium mcp-equity: guard denies over-quota, L1 keeps service mounte
   assert.equal(recorded.length, 0, "denied call must not be recorded");
 
   // Guard allows within L1 capacity (10 <= 10).
-  assert.equal(guard({ name: "mcp__TextGenerateSpeech__tts", callId: "t2", arguments: { input: "x".repeat(10) } }), undefined);
+  const t2Exec = { name: "mcp__TextGenerateSpeech__tts", callId: "t2", arguments: { input: "x".repeat(10) } };
+  assert.equal(guard(t2Exec), undefined);
   assert.deepEqual(recorded, [["tts", 10]]);
-  // Next call sees freeCapacity 0 -> denied AND schedules microtask refresh() to unmount exhausted service!
+  // Next call sees freeCapacity 0 -> denied; while t2 is still in-flight, service MUST stay mounted so t2 is not aborted!
   assert.ok(guard({ name: "mcp__TextGenerateSpeech__tts", callId: "t3", arguments: { input: "a" } })?.reason);
   await Promise.resolve();
-  assert.equal(registered.has("TextGenerateSpeech"), false, "exhausted MCP service must be unmounted on microtask after guard denial");
+  assert.equal(registered.has("TextGenerateSpeech"), true, "in-flight call t2 must not be aborted by premature unmount");
+  // Once t2 finishes (tools/result), exhausted service unmounts immediately!
+  for (const fn of resultListeners) fn(t2Exec, { isError: false, value: {} });
+  assert.equal(registered.has("TextGenerateSpeech"), false, "exhausted MCP service must be unmounted once in-flight calls settle");
 
   // hostStatusOf catch returns "error" -> service NOT ready -> built-in NOT shadowed.
   listThrows = true;
@@ -977,5 +989,141 @@ test("Medium catalog-feed.js: respects abort signal, guards deleted provider, tr
     if (prevKey === undefined) delete process.env.CF_TEST_KEY;
     else process.env.CF_TEST_KEY = prevKey;
     restore();
+  }
+});
+
+test("DSH 0.3.0-rc.2 适配与深度审计回归：timer 释放、PTC schema、offloaded 图片、HTTPS、budget 防死循环、standalone provider 补货", async (t) => {
+  const { assertSupportedJsonSchema } = await import("@deepseek-ai/dsh-tools");
+  const { buildInput } = await import("../lib/content.js");
+  const { download } = await import("../lib/media-tools.js");
+
+  // 1) 冷启动 mcpManager 轮询：DSH TimerService.setInterval 返回 disposer 函数（无 clearInterval）
+  let pollFn = null;
+  let timerDisposed = 0;
+  let managerReady = null;
+  const pollCtx = {
+    get(svc) {
+      if (svc === "mcpManager") return managerReady;
+      if (svc === "timer") return { setInterval(fn) { pollFn = fn; return () => { timerDisposed += 1; }; } };
+      if (svc === "credentials") return { resolve: async () => ({ value: "sk-test" }) };
+      return undefined;
+    },
+    on() { return () => {}; },
+  };
+  const pollMcp = registerEquityMcp(pollCtx, { mode: "EnhancedSearch" });
+  assert.equal(typeof pollFn, "function");
+  managerReady = { register: () => () => {}, list: () => [] };
+  pollFn();
+  assert.equal(timerDisposed, 1, "mcpManager 就绪后必须调用 disposer 停止轮询定时器");
+  pollMcp.dispose();
+
+  // 2) 媒体工具参数通过 DSH 0.3 PTC assertSupportedJsonSchema（无 minimum/maximum）
+  const registeredTools = [];
+  registerMediaTools(
+    { get: () => undefined, tools: { register: (def) => { registeredTools.push(def); return () => {}; } } },
+    {
+      apiKeyEnv: "TEST_KEY", pluginName: "test", origin: "https://dashscope.aliyuncs.com",
+      imageModels: ["qwen-image-3.0-pro"], videoModels: ["wan3.0-video"],
+      defaultImageModel: "qwen-image-3.0-pro", defaultVideoModel: "wan3.0-video",
+    },
+  );
+  assert.equal(registeredTools.length, 3);
+  for (const def of registeredTools) {
+    assert.doesNotThrow(() => assertSupportedJsonSchema(def.parameters), `${def.name} parameters 必须通过 DSH 0.3 PTC schema 校验`);
+  }
+
+  // 3) ImageBlock.offloaded === true 不得调用 attachments.readImage
+  let readCount = 0;
+  const input = await buildInput(
+    {
+      messages: [
+        { role: "developer", content: [{ type: "tool-addition", toolName: "t" }] },
+        { role: "user", content: [{ type: "image", offloaded: true, attachment: { attachmentId: "sha256:" + "a".repeat(64), mediaType: "image/png", bytes: 10, width: 2, height: 2 } }] },
+      ],
+    },
+    { id: "qwen3.6-plus", input: ["text", "image"] },
+    { readImage: async () => { readCount += 1; throw new Error("should not read"); }, imageHostPath: () => "/tmp/x.png" },
+  );
+  assert.equal(readCount, 0);
+  assert.equal(input.length, 1);
+  assert.equal(input[0].content[0].type, "input_text");
+
+  // 4) route-guard HTTPS TLS 支持
+  assert.equal(
+    trustedRouteRequest({ headers: { host: "127.0.0.1:49419", origin: "https://127.0.0.1:49419", "sec-fetch-site": "same-origin" } }, "127.0.0.1", "https:"),
+    true,
+  );
+  assert.equal(
+    trustedRouteRequest({ headers: { host: "127.0.0.1:49419", origin: "http://127.0.0.1:49419", "sec-fetch-site": "same-origin" } }, "127.0.0.1", "https:"),
+    false,
+  );
+
+  // 5) budget.js 损坏负数 periodAnchor 不死循环 + 连续两次 setTierFallback 保留 planUsagePercent
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qwen-budget-guard-"));
+  try {
+    const file = path.join(tmpDir, "budget.json");
+    fs.writeFileSync(file, JSON.stringify({ periodAnchor: -1e20, totalCalls: 3 }));
+    const b = new HarnessBudget({ filePath: file, config: { tier: "auto" } });
+    b.setTier({ specCode: "pro", quota: {}, usage: { per1MonthPercentage: 0.42, per1MonthResetTime: Date.now() + 86400_000 }, subscription: {} });
+    b.setTierFallback("err1");
+    assert.equal(b.status().tier.planUsagePercent, 42);
+    b.setTierFallback("err2");
+    assert.equal(b.status().tier.planUsagePercent, 42, "连续第二次 fallback 不得清空 planUsagePercent");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 6) bridge-client: platform.qianwenai.com host-only Cookie 不得遮蔽网关 Cookie
+  const now = Date.now();
+  const filtered = filterConsoleCookies([
+    { name: "csrf", value: "platform-only", domain: "platform.qianwenai.com", expires: (now + 60_000) / 1000 },
+    { name: "csrf", value: "parent-token", domain: ".qianwenai.com", expires: (now + 60_000) / 1000 },
+    { name: "login_qianwenai_ticket", value: "tk", domain: ".qianwenai.com", expires: (now + 60_000) / 1000 },
+  ], now);
+  assert.ok(filtered && filtered.includes("csrf=parent-token") && !filtered.includes("platform-only"));
+
+  // 7) 压缩响应（Content-Encoding: gzip）解压后长度大于 Content-Length 不得误判截断
+  const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "qwen-dl-gzip-"));
+  const origLookup = dns.promises.lookup;
+  dns.promises.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  try {
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...new Array(64).fill(0)]);
+    const saved = await download(
+      async () => new Response(pngBytes, { status: 200, headers: { "content-type": "image/png", "content-length": "20", "content-encoding": "gzip" } }),
+      "https://cdn.example.com/a.png",
+      dlDir, "test", "png",
+    );
+    assert.equal(saved.bytes, pngBytes.length);
+  } finally {
+    dns.promises.lookup = origLookup;
+    fs.rmSync(dlDir, { recursive: true, force: true });
+  }
+
+  // 8) DSH 0.3 standalone @deepseek-ai/dsh-llm-pi-ai/provider 补货支持
+  const { restore: restoreHome } = isolateHome("qwen-standalone-");
+  const prevKey = process.env.CF_STANDALONE_KEY;
+  process.env.CF_STANDALONE_KEY = "sk-test";
+  try {
+    let standaloneCfg = { provider: "qwentokenplan", apiKeyEnv: "CF_STANDALONE_KEY", baseURL: "https://gw.invalid/v1", models: [] };
+    const standaloneEntry = { options: { id: "row-1", name: "@deepseek-ai/dsh-llm-pi-ai/provider", get config() { return standaloneCfg; } } };
+    const editor = {
+      entries: () => [standaloneEntry],
+      edit: async (_e, fn) => { standaloneCfg = fn(structuredClone(standaloneCfg)); },
+    };
+    const feed = new CatalogFeed({
+      ctx: { get: (n) => (n === "configEditor" ? editor : undefined), logger: { info() {}, warn() {}, debug() {} } },
+      catalog: { find: () => undefined },
+      feedProvider: "qwentokenplan",
+      pluginName: "test",
+      fetchImpl: async () => new Response(JSON.stringify({ data: [{ id: "qwen4-max" }] }), { status: 200 }),
+    });
+    const res = await feed.run();
+    assert.deepEqual(res.added, ["qwen4-max"]);
+    assert.equal(standaloneCfg.models.length, 1);
+    assert.equal(standaloneCfg.models[0].id, "qwen4-max");
+  } finally {
+    if (prevKey === undefined) delete process.env.CF_STANDALONE_KEY;
+    else process.env.CF_STANDALONE_KEY = prevKey;
+    restoreHome();
   }
 });

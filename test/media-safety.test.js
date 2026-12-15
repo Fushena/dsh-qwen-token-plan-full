@@ -539,3 +539,28 @@ test("E2 轮询 HTTP 失败且 body 不可解析时仍报 HTTP 状态（保留�
     await assert.rejects(p, /查询视频任务失败：HTTP 502/);
   });
 });
+
+test("DSH 0.3+ 兼容：存在 tools.include 时按 agent.model.current().provider 隔离媒体工具", () => {
+  const included = [];
+  let disposed = false;
+  const ctx = {
+    get: () => undefined,
+    tools: {
+      register() { throw new Error("DSH 0.3+ 存在 include 且有 provider 白名单时不应走 register"); },
+      include(reg) { included.push(reg); return () => { disposed = true; }; },
+    },
+  };
+  const dispose = registerMediaTools(ctx, {
+    ...makeOpts(async () => new Response("{}")),
+    providerId: "qwen-token-plan-full",
+    acceptProviders: ["qwentokenplan"],
+  });
+  assert.equal(included.length, 1);
+  assert.deepEqual(included[0].getAll().map((t) => t.name), ["qwen_generate_image", "qwen_generate_speech", "qwen_generate_video"]);
+  assert.equal(included[0].getAll({ model: { current: () => ({ provider: "qwen-token-plan-full" }) } }).length, 3);
+  assert.equal(included[0].getAll({ model: { current: () => ({ provider: "qwentokenplan" }) } }).length, 3);
+  assert.deepEqual(included[0].getAll({ model: { current: () => ({ provider: "ark-agent-plan" }) } }), []);
+  assert.equal(included[0].get("qwen_generate_image", { model: { current: () => ({ provider: "deepseek" }) } }), undefined);
+  dispose();
+  assert.equal(disposed, true);
+});

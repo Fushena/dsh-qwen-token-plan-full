@@ -530,3 +530,46 @@ test('跨 provider 执行隔离：真实 Agent id 定位线路，跨线路和未
 
   mcp.dispose();
 });
+
+test('DSH 0.3+ 兼容：tools.definitions 移除后，callTool 通过 tools.visible(agent) 查找并调用 MCP 工具', async () => {
+  const toolDef = {
+    name: 'mcp__TextGenerateImage__text_to_image',
+    description: 'generate image',
+    parameters: { type: 'object', properties: { prompt: { type: 'string' } } },
+    async execute(args) { return { content: [{ type: 'text', text: `img:${args.prompt}` }] }; },
+  };
+  const agent = { id: 's-1', model: { current: () => ({ provider: 'qwen-token-plan-full' }) } };
+  const ctx = {
+    get(service) {
+      if (service === 'credentials') return { resolve: async () => ({ value: 'sk-fixture' }) };
+      if (service === 'mcpManager') {
+        return {
+          register: () => () => {},
+          list: () => [{ name: 'TextGenerateImage', status: { state: 'connected' } }],
+        };
+      }
+      if (service === 'tools') {
+        return {
+          guard: () => () => {},
+          visible: (scope) => {
+            assert.equal(scope, agent);
+            return new Map([[toolDef.name, toolDef]]);
+          },
+        };
+      }
+      return undefined;
+    },
+    on() { return () => {}; },
+  };
+  const mcp = registerEquityMcp(ctx, { mode: 'TextGenerateImage' });
+  await mcp.rearm();
+  const res = await mcp.callTool(
+    'TextGenerateImage',
+    { agent },
+    (items, defs) => ({ rawName: items[0].name, definition: defs[0] }),
+    () => ({ prompt: 'cat' }),
+  );
+  assert.equal(res.tool, 'text_to_image');
+  assert.equal(res.value.content[0].text, 'img:cat');
+  mcp.dispose();
+});

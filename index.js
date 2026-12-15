@@ -1,12 +1,13 @@
 import z from "@deepseek-ai/schemastery";
 import { RetryPolicySchema } from "@deepseek-ai/dsh-llm";
+import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { DynamicCatalog } from "./lib/catalog.js";
 import { CatalogFeed } from "./lib/catalog-feed.js";
 import { QwenTokenPlanAdapter } from "./lib/adapter.js";
 import { registerMediaTools } from "./lib/media-tools.js";
 import { normalizeHarnessMode } from "./lib/harness.js";
 import { HarnessBudget } from "./lib/budget.js";
-import { fetchTierInfo, fetchEquityInfo, fetchServiceQuotas, readConsoleCookie } from "./lib/gateway.js";
+import { fetchSecToken, fetchTierInfo, fetchEquityInfo, fetchServiceQuotas, readConsoleCookie } from "./lib/gateway.js";
 import { ReloginFlow } from "./lib/relogin.js";
 import { createProxyFetch, redactProxyUrl } from "./lib/proxy.js";
 import { trustedRouteRequest } from "./lib/route-guard.js";
@@ -108,7 +109,8 @@ function json(res, status, payload) {
 function trustedRouteRequestFor(server) {
   // 本进程的绑定地址（如 "127.0.0.1"）：Host 除回环外，只允许等于它。
   const bindHost = (() => { try { return String(server?.host ?? ""); } catch { return ""; } })();
-  return (req) => trustedRouteRequest(req, bindHost);
+  const protocol = (() => { try { return typeof server?.protocol === "string" ? server.protocol : undefined; } catch { return undefined; } })();
+  return (req) => trustedRouteRequest(req, bindHost, protocol);
 }
 
 export function apply(ctx, config = {}) {
@@ -173,10 +175,12 @@ export function apply(ctx, config = {}) {
     budget, logger: ctx.logger, pluginName: name,
     allowedProviders: watched,
     providerOfExec: (exec) => {
+      const direct = exec?.agent?.model?.current?.()?.provider;
+      if (typeof direct === "string" && direct !== "") return direct;
       const id = exec?.agent?.id;
       if (typeof id !== "string" || id === "") return undefined;
-      // ToolExecution.agent 的公开契约只有 SessionId，不存在 exec.agent.session。
-      // sessions.get(id) 返回同一 live Session，可复用 request/header 的观察映射。
+      // 兜底：旧版宿主 ToolExecution.agent 只有 SessionId，无 model.current()，
+      // 通过 sessions.get(id) 复用 request/header 的观察映射。
       try {
         const session = ctx.get?.("sessions")?.get?.(id);
         return sessionProviders.get(session);
@@ -228,13 +232,36 @@ export function apply(ctx, config = {}) {
   // 控制台 Cookie 缺失或网关失败时用 config.tier/内置表兜底（standard），预算机制不失效。
   // Cookie 类失败自动触发登录会话（autoRelogin 开启且有 Chrome 桥时）：开登录页轮询收割，
   // 登录成功 → 新 Cookie 写回 ~/.dsh/.env + 凭据服务 → 立即重取等级/权益（见下方 relogin）。
-  const cookieEnv = String(config.consoleCookieEnv || "BAILIAN_CONSOLE_COOKIE");
+  const cookieEnv = String(config.consoleCookieEnv || "BAILIAN_CONSOLE_COOKIE").trim() || "BAILIAN_CONSOLE_COOKIE";
   const resolveCookie = async () => {
-    const storedCookie = await ctx.credentials.resolve(cookieEnv);
-    return storedCookie?.value ?? readConsoleCookie(cookieEnv);
+    try {
+      const cred = ctx.get?.("credentials") ?? ctx.credentials;
+      if (cred && typeof cred.resolve === "function" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(cookieEnv)) {
+        const storedCookie = await cred.resolve(credentialRef(cookieEnv));
+        if (typeof storedCookie?.value === "string" && storedCookie.value.trim() !== "") {
+          return storedCookie.value.trim();
+        }
+      }
+    } catch { /* 回退 .env / process.env */ }
+    return readConsoleCookie(cookieEnv);
   };
   let tierRefreshing = null;
   let tierRetryTimer = null;
+  // 并发取 secToken 复用同一在途请求（按 cookie 分键）：启动、面板刷新与重登回调
+  // 并发调用 refreshTier / refreshEquities 时，只打一次 user/info.json，避免重复握手与失败放大。
+  let inflightSecToken = null;
+  const resolveSecToken = (cookie) => {
+    if (inflightSecToken && inflightSecToken.cookie === cookie) return inflightSecToken.promise;
+    const entry = {
+      cookie,
+      promise: fetchSecToken(cookie, proxyFetch, refreshSignal()).finally(() => {
+        if (inflightSecToken === entry) inflightSecToken = null;
+      }),
+    };
+    inflightSecToken = entry;
+    return entry.promise;
+  };
+
   // 「60 秒后自动重试一次」必须名副其实：重试再失败不再排下一次，
   // 否则断网时每分钟 fetch+setTierFallback→budget#save 无限写盘（2026-11-13 修复）。
   let tierRetried = false;
@@ -248,7 +275,8 @@ export function apply(ctx, config = {}) {
           relogin.maybeAuto(`未配置 ${cookieEnv}`).catch(() => {});
           return;
         }
-        const info = await fetchTierInfo({ cookie, fetchImpl: proxyFetch, signal: refreshSignal() });
+        const secToken = await resolveSecToken(cookie);
+        const info = await fetchTierInfo({ cookie, secToken, fetchImpl: proxyFetch, signal: refreshSignal() });
         if (!stopped) {
           budget.setTier(info);
           // 取数成功 = Cookie 仍有效：清零自动登录的连续失败计数。
@@ -297,13 +325,15 @@ export function apply(ctx, config = {}) {
       try {
         const cookie = await resolveCookie();
         if (!cookie) return;
+        const signal = refreshSignal();
+        const sharedToken = await resolveSecToken(cookie);
         // 两层独立取数、独立落盘：任一层失败不该让另一层的快照作废
         // （它们来自不同接口，第一层还多一跳 DescribeFqInstance，更容易失败）。
         const [equityResult, serviceResult] = await Promise.allSettled([
-          fetchEquityInfo({ cookie, fetchImpl: proxyFetch, signal: refreshSignal() }),
+          fetchEquityInfo({ cookie, secToken: sharedToken, fetchImpl: proxyFetch, signal }),
           config.serviceQuotas === false
             ? Promise.resolve(null)
-            : fetchServiceQuotas({ cookie, fetchImpl: proxyFetch, signal: refreshSignal() }),
+            : fetchServiceQuotas({ cookie, secToken: sharedToken, fetchImpl: proxyFetch, signal }),
         ]);
         if (stopped) return;
         if (equityResult.status === "fulfilled") {
@@ -331,20 +361,34 @@ export function apply(ctx, config = {}) {
   // 预算是 180s；让用户的一个点击同步等最长 3 分钟的付费生成，只会等到前端超时报错、
   // 后台却还在花钱。所以前台刷新只保证「目录 + 余额」立刻回来，探测转后台继续，
   // 探完由 emitAdaptersUpdated 通知宿主，下一轮轮询自然看到新规格。
+  const notifyCatalogUpdated = () => {
+    if (stopped || !registerProvider) return;
+    if (typeof ctx.emit === "function") ctx.emit("llm/models-updated", providerId);
+    if (typeof ctx.llm?.emitAdaptersUpdated === "function") ctx.llm.emitAdaptersUpdated();
+  };
   let probing = false;
   const refreshCatalog = (options = {}) => {
     const { foreground = false, ...rest } = options;
     const task = catalog.refresh(refreshSignal(), { probeSignal: probeSignal(), ...rest }).then((updated) => {
-      if (updated && !stopped) ctx.llm.emitAdaptersUpdated();
+      if (updated) notifyCatalogUpdated();
       return updated;
     });
     if (!foreground) return task;
     // 目录部分（/models，30s 预算）与探测部分（180s）之间没有可观测的分界点，
     // 所以前台只给 task 一个短观察窗：窗内完成就用真结果，否则先回旧快照。
-    // 任务本身**不取消**（探测已在跑，取消等于白花钱），只是不再让用户等它。
+    // 任务本身**不取消**（探测已在跑，取消等于白花钱），完成后若目录更新则补跑一次 triggerFeed。
     probing = true;
-    task.catch(() => {}).finally(() => { probing = false; });
-    return Promise.race([task, new Promise((r) => { const t = setTimeout(() => r(false), FOREGROUND_REFRESH_WAIT_MS); t.unref?.(); })]);
+    let timedOut = false;
+    task.then((updated) => {
+      if (timedOut && updated && !stopped && feed) triggerFeed();
+    }).catch(() => {}).finally(() => { probing = false; });
+    return Promise.race([
+      task,
+      new Promise((r) => {
+        const t = setTimeout(() => { timedOut = true; r(false); }, FOREGROUND_REFRESH_WAIT_MS);
+        t.unref?.();
+      }),
+    ]);
   };
   // 目录刷新后顺带补货。关键坑（2026-11-17 实测）：HMR 事务用 AsyncLocalStorage 标记，
   // 异步链会继承——启动 tick 生在事务里，延后多久的定时器回调都仍带标记，直接调
@@ -358,7 +402,8 @@ export function apply(ctx, config = {}) {
     try { origin = ctx.get?.("webServer")?.getOrigin?.(); } catch { /* 监听未绑定 */ }
     if (!origin) { feed.run().catch(() => {}); return; }
     // 必须用原生 fetch 直连回环，不能走 proxyFetch（代理会把本机请求绕出去）。
-    globalThis.fetch(`${origin}${ROUTE_PREFIX}/feed`, { method: "POST", signal: AbortSignal.timeout(60_000) })
+    const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(60_000)]);
+    globalThis.fetch(`${origin}${ROUTE_PREFIX}/feed`, { method: "POST", signal })
       .catch(() => { /* 触发失败等下一周期或面板手动刷新 */ });
   };
   const catalogTick = () => {
@@ -446,6 +491,9 @@ export function apply(ctx, config = {}) {
   // 会话恢复/重放不发 session/event，不会重复计数；WeakMap 随会话对象回收，无泄漏。
   ctx.effect(() => {
     const providerOfMessage = (event) => {
+      // DSH 0.2+/0.3+ 所有适配器（含本插件与中断消息）都会写入 event.data.message.source.provider。
+      const fromSource = event?.data?.message?.source?.provider;
+      if (typeof fromSource === "string" && fromSource) return fromSource;
       const stream = event?.data?.stream;
       if (!Array.isArray(stream)) return undefined;
       for (const entry of stream) {
@@ -480,15 +528,21 @@ export function apply(ctx, config = {}) {
     return () => { try { if (typeof off === "function") off(); else ctx.off?.("session/event", onSessionEvent); } catch { /* best effort */ } };
   }, "qwen-token-plan-full: usage observer");
 
+  let siteTask = null;
+  let siteResolved = false;
+  let siteRetryAfter = 0;
+  let siteGen = 0;
+  let siteAbort = null;
   // 站点自动判定：启动时并发探测国内站/国际站，命中后把整套 URL 一起换。
   // 判定不出来（无 key / 两站点都不通 / 断网）时保留国内站默认值，插件照常可用。
-  const detectOnce = async () => {
+  const detectOnce = async (gen, signal) => {
     try {
       const result = await detectSite({
         ctx, apiKeyEnv, pluginName: name, fetchImpl: proxyFetch,
-        signal: lifetime.signal, logger: ctx.logger,
+        signal, logger: ctx.logger,
       });
-      if (stopped) return;
+      // 严守代际：热换 Key 后旧代际探测晚到不得覆写新站点的 route / adapter / catalog。
+      if (stopped || gen !== siteGen) return;
       siteState = { site: result.site, reason: result.reason, probed: result.probed === true };
       if (result.endpoint === route.endpoint) return;
       // 就地改：media tools 捕获的是这个对象本身，换新对象它们就看不见。
@@ -496,25 +550,15 @@ export function apply(ctx, config = {}) {
       adapter.retarget({ endpoint: route.endpoint, chatEndpoint: route.chatEndpoint });
       catalog.retarget(route.modelsUrl);
       ctx.logger?.info?.(`${name}: Token Plan 站点判定为 ${result.site}（${result.reason}），端点已切到 ${route.endpoint}`);
-      ctx.llm.emitAdaptersUpdated();
+      notifyCatalogUpdated();
     } catch (error) {
-      if (stopped) return;
+      if (stopped || gen !== siteGen) return;
       siteState = { site: "cn", reason: `判定异常：${error instanceof Error ? error.message : String(error)}`, probed: false };
       ctx.logger?.warn?.(`${name}: 站点自动判定异常，保留国内站端点（${siteState.reason}）`);
     }
   };
   // 判定成功才固化；失败（断网/超时/两站点都不通）留 null 让下次重试。
-  //
-  // 为什么不能连失败一起缓存：siteTask ??= detectOnce() 会把「启动瞬间断网 → 回落 cn」
-  // 永久钉住。国际站 key 在国内站一律 401，而 AUTH 不在 DEFAULT_RETRYABLE_CODES 里，
-  // llm-retry 不救 → 网络恢复后每一轮仍然直接失败，只能重启进程。
-  // 2026-11-18 实测：启动期断网后连续三轮全是 AUTH 401，恢复后重探次数 0。
-  let siteTask = null;
-  let siteResolved = false;
-  let siteRetryAfter = 0;
-  let siteGen = 0;
-  // 失败后的重试冷却：没有它，断网时每个请求都要先白等满 15s 探测预算
-  // （两个站点各一次），比原来的「只探一次」更慢。30s 与目录刷新同量级。
+  // 失败后的重试冷却：没有它，断网时每个请求都要先白等满 15s 探测预算。30s 与目录刷新同量级。
   const SITE_RETRY_COOLDOWN_MS = 30_000;
   const resolveSite = ({ force = false } = {}) => {
     if (stopped) return Promise.resolve();
@@ -529,7 +573,10 @@ export function apply(ctx, config = {}) {
     }
     if (!siteTask) {
       const gen = siteGen;
-      siteTask = detectOnce().then(() => {
+      const probeAbort = new AbortController();
+      siteAbort = probeAbort;
+      const probeSig = AbortSignal.any([lifetime.signal, probeAbort.signal]);
+      siteTask = detectOnce(gen, probeSig).then(() => {
         if (gen !== siteGen) return;
         // detectOnce 内部已把成功/失败写进 siteState；只有拿到 200 才算判定完成。
         if (siteState.probed) siteResolved = true;
@@ -538,7 +585,10 @@ export function apply(ctx, config = {}) {
         if (gen !== siteGen) return;
         siteRetryAfter = Date.now() + SITE_RETRY_COOLDOWN_MS;
       }).finally(() => {
-        if (gen === siteGen) siteTask = null;
+        if (gen === siteGen) {
+          siteTask = null;
+          if (siteAbort === probeAbort) siteAbort = null;
+        }
       });
     }
     return siteTask;
@@ -554,6 +604,8 @@ export function apply(ctx, config = {}) {
       const onCredUpdate = (ref) => {
         if (stopped || String(ref ?? "") !== apiKeyEnv) return;
         siteGen += 1;
+        try { siteAbort?.abort(); } catch { /* best effort */ }
+        siteAbort = null;
         siteResolved = false;
         siteRetryAfter = 0;
         siteTask = null;
@@ -577,7 +629,7 @@ export function apply(ctx, config = {}) {
     };
   }
 
-  if (config.mediaTools !== false && typeof ctx.tools?.register === "function") {
+  if (config.mediaTools !== false && (typeof ctx.tools?.include === "function" || typeof ctx.tools?.register === "function")) {
     const imageModels = Array.isArray(config.imageModels) && config.imageModels.length
       ? config.imageModels.map(String) : DEFAULT_IMAGE_MODELS;
     const videoModels = Array.isArray(config.videoModels) && config.videoModels.length
@@ -635,6 +687,7 @@ export function apply(ctx, config = {}) {
             // feed.run() 必须在 refreshCatalog() 落定之后执行，避免读到刷新前的旧目录。
             const catalogTask = refreshCatalog({ reprobe: incomplete, foreground: true });
             const catalogThenFeed = feed ? catalogTask.catch(() => {}).then(() => feed.run()) : catalogTask;
+            // refreshTier 与 refreshEquities 通过 resolveSecToken 自动复用同一次 user/info.json 握手。
             await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
             return json(res, 200, statusPayload());
           }
@@ -676,9 +729,10 @@ export function apply(ctx, config = {}) {
     const equityTimer = makeTimer(() => { if (!stopped) refreshEquities().catch(() => {}); }, EQUITY_REFRESH_MS);
     return () => {
       stopped = true;
+      try { siteAbort?.abort(); } catch { /* best effort */ }
       lifetime.abort();
       relogin.dispose();
-      try { proxyFetch.close?.(); } catch { /* best effort */ }
+      Promise.resolve(proxyFetch.close?.()).catch(() => {});
       clearTimer(catalogTimer);
       clearTimer(tierTimer);
       clearTimer(equityTimer);
