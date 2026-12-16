@@ -1262,3 +1262,194 @@ test("动态目录快照与自动适配：deepseek-v4.1-flash-1214 1M 上下文�
     clearProbeCache();
   }
 });
+
+test("v0.7.10 深度审计回归：Chat 多模态与 offloaded、headless 激活、国际站保活、表格 rowspan、探测 402/408、OpenAPI 内层码与 31 天校准", async () => {
+  const { buildChatRequestBody } = await import("../lib/chat.js");
+  const { formatOffloadedImage } = await import("../lib/content.js");
+  const { DynamicCatalog, extractBailianDocSpecs, parseTokenCount } = await import("../lib/catalog.js");
+  const { probeModelCapabilities, clearProbeCache } = await import("../lib/capability-probe.js");
+  const { fetchServiceQuotas } = await import("../lib/gateway.js");
+  const { HarnessBudget } = await import("../lib/budget.js");
+  const { proxyFromEnv, shouldBypassProxy } = await import("../lib/proxy.js");
+  const { displayName, releaseDate } = await import("../lib/model-display.js");
+  const { resolveReasoningEffort } = await import("../lib/harness.js");
+  const { requestDeadline } = await import("../lib/timeout.js");
+  const pluginMod = await import("../index.js");
+
+  // 1) 3参 offloaded 沙箱路径 + Chat 路线多模态 image_url 与历史助手图片投影
+  const fakeAtt = {
+    imageHostPath: (ref) => `/host/att/${ref.id}.png`,
+    readImage: async (ref) => ({ ref: { ...ref, mediaType: "image/png" }, data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }),
+  };
+  const mapHostPath = (p) => p.replace("/host/", "/sandbox/");
+  assert.ok(formatOffloadedImage({ type: "image", offloaded: true, attachment: { id: "a1", mediaType: "image/png" } }, fakeAtt, mapHostPath).includes("/sandbox/att/a1.png"));
+
+  const glmVision = { id: "glm-5.4", input: ["text", "image"], maxTokens: 131072, reasoning: true, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "high", transport: "chat" };
+  const visionBody = await buildChatRequestBody({
+    messages: [
+      { role: "user", content: [{ type: "text", text: "看图" }, { type: "image", attachment: { id: "live1", mediaType: "image/png" } }] },
+      { role: "assistant", content: [{ type: "image", attachment: { id: "asst1", mediaType: "image/png" } }] },
+    ],
+  }, glmVision, fakeAtt, mapHostPath);
+  assert.ok(Array.isArray(visionBody.messages[0].content), "多模态 GLM 应发送 OpenAI image_url 数组");
+  assert.equal(visionBody.messages[0].content[1].type, "image_url");
+  assert.ok(visionBody.messages[0].content[1].image_url.url.startsWith("data:image/png;base64,"));
+  assert.ok(visionBody.messages[1].content.includes("/sandbox/att/asst1.png"));
+
+  const glmTextOnly = { id: "glm-5.3", input: ["text"], maxTokens: 131072, reasoning: false, transport: "chat" };
+  const offloadedChat = await buildChatRequestBody({
+    messages: [{ role: "user", content: [{ type: "image", offloaded: true, attachment: { id: "off1", mediaType: "image/png" } }] }],
+  }, glmTextOnly, fakeAtt, mapHostPath);
+  assert.ok(offloadedChat.messages[0].content.includes("/sandbox/att/off1.png"), "纯文本 GLM 对 offloaded 图片应投影为沙箱路径文本");
+
+  // 2) headless 无 webServer 激活：inject 不得硬依赖 webServer
+  assert.equal(pluginMod.inject.includes("webServer"), false, "webServer 必须改为可选注入");
+  const { home, restore } = isolateHome("qtpf-v0710-");
+  const prevFetch = globalThis.fetch;
+  try {
+    let phase = "intl-ok";
+    const routes = [];
+    const registeredAdapters = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/models")) {
+        if (phase === "outage") throw new TypeError("transient outage");
+        if (u.includes("ap-southeast-1")) return Response.json({ data: [{ id: "qwen4-max" }] });
+        return new Response("unauthorized", { status: 401 });
+      }
+      return Response.json({});
+    };
+    const cleanups = [];
+    const webServer = {
+      host: "127.0.0.1",
+      getOrigin: () => "http://0.0.0.0:1",
+      register: ({ handler }) => { routes.push(handler); return () => {}; },
+    };
+    const ctx = {
+      llm: {
+        registerConfigurableProviders() {},
+        registerAdapter: (_ids, adapter) => { registeredAdapters.push(adapter); return () => {}; },
+        emitAdaptersUpdated() {},
+      },
+      credentials: { resolve: async () => ({ value: "sk-intl-key" }) },
+      get: (n) => (n === "credentials" ? ctx.credentials : n === "webServer" ? webServer : undefined),
+      effect: (fn) => { cleanups.push(fn()); },
+      on: () => () => {},
+      interval: () => () => {},
+      timeout: () => () => {},
+      fiber: {},
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    };
+    pluginMod.apply(ctx, { mediaTools: false, proxy: "none", autoRelogin: false, catalogFeed: false });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(registeredAdapters[0].endpoint.includes("ap-southeast-1"), "初始探测应切至国际站");
+
+    // 3) 瞬断期间手动 POST /refresh 不得把已验证的国际站覆写回国内站
+    phase = "outage";
+    let statusBody = "";
+    await routes[0](
+      { method: "POST", url: "/qwen-token-plan-full/refresh", headers: { host: "127.0.0.1:1" }, socket: { remoteAddress: "127.0.0.1" } },
+      { writeHead() {}, end(b) { statusBody = String(b); } },
+    );
+    assert.ok(registeredAdapters[0].endpoint.includes("ap-southeast-1"), "瞬断失败不得把已验证的国际站回退到国内站");
+    assert.equal(JSON.parse(statusBody).provider.site, "intl");
+    for (const c of cleanups.reverse()) { try { c?.(); } catch {} }
+  } finally {
+    globalThis.fetch = prevFetch;
+    restore();
+  }
+
+  // 4) 表格 rowspan + 单格多 ID + 卡片作用域 + parseTokenCount 日期过滤与万单位
+  assert.equal(parseTokenCount("2026年上线 100万"), 1_000_000);
+  assert.equal(parseTokenCount("发布于 2026-12-16"), null);
+  const complexHtml = `
+    <table>
+      <tr><th>系列</th><th>模型 ID</th><th>上下文长度</th><th>思考模式</th><th>内置工具</th></tr>
+      <tr><td rowspan="2">GLM</td><td>glm-6-chat / v6.0 / glm-6-chat-1215</td><td>1M</td><td>不支持</td><td>不支持</td></tr>
+      <tr><td>qwen5-plain</td><td>512K</td><td>支持</td><td>不支持</td></tr>
+    </table>
+    <a class="adoc-help-center-card"><strong class="adoc-help-center-card-title">chat-model-no-body</strong></a>
+    <a class="adoc-help-center-card"><strong class="adoc-help-center-card-title">vid-only</strong><div class="adoc-help-center-card-body">视频生成</div></a>
+  `;
+  const docSpecs = extractBailianDocSpecs(complexHtml);
+  assert.equal(docSpecs.exact.get("glm-6-chat")?.reasoning, false);
+  assert.equal(docSpecs.exact.get("glm-6-chat-1215")?.supportsBuiltinTools, false);
+  assert.equal(docSpecs.exact.has("v6.0"), false, "纯版本字样不应被误解析为模型 ID");
+  assert.equal(docSpecs.exact.get("qwen5-plain")?.contextWindow, 524288, "rowspan 后第二行列偏移必须正确对齐");
+  assert.equal(docSpecs.nonChatIds.has("chat-model-no-body"), false, "缺少 card-body 的卡片不得吞并下一张卡片描述");
+  assert.equal(docSpecs.nonChatIds.has("vid-only"), true);
+
+  // 5) capability-probe: HTTP 402/408 判 incomplete；缓冲内后续 response.failed 覆盖 response.created
+  clearProbeCache();
+  const r408 = await probeModelCapabilities("m-408", {
+    endpoint: "https://example.invalid/v1/responses",
+    key: "k",
+    fetchImpl: async () => ({ ok: false, status: 408, body: { cancel: async () => {} } }),
+  });
+  assert.equal(r408.incomplete, true, "HTTP 408 必须判 incomplete 而不是 rejected");
+  const r402 = await probeModelCapabilities("m-402", {
+    endpoint: "https://example.invalid/v1/responses",
+    key: "k",
+    fetchImpl: async () => ({ ok: false, status: 402, body: { cancel: async () => {} } }),
+  });
+  assert.equal(r402.incomplete, true, "HTTP 402 必须判 incomplete 而不是 rejected");
+  clearProbeCache();
+  const rMulti = await probeModelCapabilities("m-multi", {
+    endpoint: "https://example.invalid/v1/responses",
+    key: "k",
+    fetchImpl: async (_u, init) => {
+      const b = JSON.parse(init.body);
+      if (b.input?.[0]?.content?.some?.((c) => c.type === "input_image")) {
+        return {
+          ok: true, status: 200,
+          text: async () => 'data: {"type":"response.created"}\n\ndata: {"type":"response.failed","response":{"error":{"code":"InvalidParameter","message":"no vision"}}}\n\n',
+        };
+      }
+      return { ok: true, status: 200, text: async () => 'data: {"type":"response.output_text.delta","delta":"ok"}\n\n' };
+    },
+  });
+  assert.deepEqual(rMulti.input, ["text"], "同缓冲内紧跟 response.created 的 response.failed 必须判为 rejected");
+
+  // 6) fetchServiceQuotas 独立校验内层 data.Code（即使外层 code === 200）
+  await assert.rejects(
+    () => fetchServiceQuotas({
+      cookie: "c=1",
+      secToken: "tok",
+      fetchImpl: async () => new Response(JSON.stringify({ code: 200, data: { Code: "Throttling", Message: "too fast" } }), { status: 200 }),
+    }),
+    /Throttling/,
+  );
+
+  // 7) HarnessBudget 31 天自然月估算锚点向上校准不得误清零 byEquity
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qtpf-cal-"));
+  try {
+    const file = path.join(tmpDir, "budget.json");
+    const now = Date.now();
+    const DAY = 86_400_000;
+    fs.writeFileSync(file, JSON.stringify({
+      periodAnchor: now + 30 * DAY,
+      periodAnchorSource: "estimated",
+      byEquity: { search_pro: 12 },
+    }));
+    const b = new HarnessBudget({ filePath: file });
+    b.setTier({ specCode: "standard", usage: { per1MonthPercentage: 0.1, per1MonthResetTime: now + 31 * DAY }, fetchedAt: now });
+    assert.equal(b.equityState("search_pro").used, 12, "31 天月向下/向上 1 天校准估算锚点时应保留本周期计数");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 8) proxy / model-display / harness / timeout 共享修复核验
+  assert.equal(proxyFromEnv({ HTTPS_PROXY: "socks5://127.0.0.1:1080", ALL_PROXY: "http://127.0.0.1:8080" }), "http://127.0.0.1:8080");
+  assert.equal(shouldBypassProxy("https://localhost:8443/x", {}), true);
+  assert.equal(displayName("qwen4-max-20261215"), "Qwen-4 Max 20261215");
+  assert.equal(releaseDate("qwen4-max-2026-12-15"), 20261215);
+  assert.throws(
+    () => resolveReasoningEffort({ reasoningEffort: "constructor" }, { id: "qwen4-max", reasoning: true, reasoningEfforts: ["high"], reasoningAliases: {} }),
+    /不支持推理档位/,
+  );
+  const dl = requestDeadline(undefined, 3_000_000_000);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dl.timedOut(), false);
+  dl.dispose();
+  clearProbeCache();
+});

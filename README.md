@@ -452,6 +452,18 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
 
+## v0.7.10（2026-12-16，全量深度审计修复与稳定性优化）
+
+- **DSH 0.3 沙箱、多模态 Chat 与 Headless 激活**：
+  - `lib/content.js` / `lib/chat.js` / `lib/adapter.js`：补齐 `resolveImageAttachmentAccess(attachments, mapHostPath, ref)` 三参调用并贯通 `fs.processPathFromHostPath`；GLM Chat 路线支持多模态视觉模型的 OpenAI `image_url` 输入、`offloaded` 图片与历史助手图片文本投影。
+  - `index.js`：将 `webServer` 从硬注入改为可选 `ctx.inject(["webServer"], ...)`，无 WebServer 的 headless/CLI/ACP profile 可正常激活 provider。
+- **站点路由、两层权益、代理与超长流**：
+  - `index.js`：`detectOnce` 瞬断未命中（`probed: false`）时保留已验证国际站不再回退国内站；`refreshEquities` 待两层余额均落定后再调用一次 `mcp.refresh()`；`resolveSecToken` 增加 45 秒成功态 TTL 缓存；`POST /refresh` 仅刷新文档与未缓存的 `incomplete` 模型（不清空健康探测缓存）；`triggerFeed` 自动归一化 `0.0.0.0`/`::` 回环地址并释放响应体；修复 `probingCount` 并发计数与前台/补货定时器清理。
+  - `lib/proxy.js` / `lib/timeout.js`：代理支持回环/`NO_PROXY` 绕过与非 HTTP 环境变量跳过续查；空闲超时改单定时器惰性重排并钳制 32 位上限。
+- **动态目录、探测、补货与工具安全**：
+  - `lib/catalog.js` / `lib/capability-probe.js` / `lib/catalog-feed.js` / `lib/model-display.js`：表格解析支持 `rowspan`/`colspan`、单格多模型 ID、卡片作用域隔离、日期防误判与 `万` 单位、5 MiB 文档读取上限；消费官方文档 `supportsBuiltinTools: false` 与 `reasoning: false`；`incomplete`/失败探测与完整探测均结合官方文档规格；持久化原始未过滤目录与 `nonChatIds`（按 `modelsUrl` 隔离、`wx` 原子 `0600` 写）；探测排除 HTTP 402/408 误拒、扫描缓冲全部事件、在运行时与导出强制 7 天 TTL、推理档位 2 路并发提速；补货器复用 `catalog.isNonChat()` 并支持同系继承规格回填；`model-display.js` 支持 8 位/ISO 日期后缀与动态跨年窗口。
+  - `lib/mcp-equity.js` / `lib/gateway.js` / `lib/budget.js` / `lib/relogin.js` / `lib/media-tools.js` / `lib/client.js`：在途调用结束检查 `!keyPresent` 延迟卸载并校验 `bailianApiKeyEnv`、`status()` 返回清洗后的 `baseHost`；`callOpenApi` 独立校验外层/内层错误码、同步 `BUILTIN_TIER_QUOTA.standard.monthly = 80000`；全模块统一尊重 `DSH_HOME`；`budget.js` 兼容 31 天自然月估算锚点向上校准与 `diskNewer` 合并 `byService` 取 max；`media-tools.js` 视频轮询加单次 30s 超时、参考图 `stat`+`open`+`fh.stat` 防 TOCTOU、嗅探切片拷贝与真实 `bailianApiKeyEnv` 文案；`client.js` 修复英文缩写、多行换行与等待期去重轮询。
+
 ## v0.7.9（2026-12-15，动态目录快照持久化、官方文档规格解析与新模型自动适配）
 
 - **修复 `deepseek-v4.1-flash-1214` 等新模型上下文误判为 163K 的根因**：

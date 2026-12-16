@@ -20,7 +20,7 @@ const DEFAULT_VIDEO_MODELS = ["wan3.0-video"];
 const ROUTE_PREFIX = "/qwen-token-plan-full";
 
 export const name = "dsh-qwen-token-plan-full";
-export const inject = ["llm", "tools", "timer", "credentials", "webServer"];
+export const inject = ["llm", "tools", "timer", "credentials"];
 
 // DSH settings discover credential inputs through the Config schema's role.
 export const Config = z.object({
@@ -114,9 +114,10 @@ function trustedRouteRequestFor(server) {
 }
 
 export function apply(ctx, config = {}) {
-  const providerId = String(config.providerId || "qwen-token-plan-full");
-  const displayName = String(config.displayName || "千问 Token Plan 全能版");
-  const apiKeyEnv = String(config.apiKeyEnv || "QWEN_TOKEN_PLAN_CN_API_KEY");
+  const providerId = String(config.providerId || "qwen-token-plan-full").trim() || "qwen-token-plan-full";
+  const displayName = String(config.displayName || "千问 Token Plan 全能版").trim() || "千问 Token Plan 全能版";
+  const apiKeyEnv = String(config.apiKeyEnv || "QWEN_TOKEN_PLAN_CN_API_KEY").trim() || "QWEN_TOKEN_PLAN_CN_API_KEY";
+  const bailianApiKeyEnv = String(config.bailianApiKeyEnv || "BAILIAN_PAYG_API_KEY").trim() || "BAILIAN_PAYG_API_KEY";
   const harnessMode = normalizeHarnessMode(config.harness);
 
   // —— 端点：auto 先按国内站装配，启动探测出结果后整套 URL 一起换（见下方 effect）。——
@@ -171,7 +172,7 @@ export function apply(ctx, config = {}) {
   // 挂上后该能力从服务端内置工具手里接管过来 —— 内置工具走模型 API 只扣 Credits，
   // MCP 才真正消耗套餐单列的权益额度。额度耗尽自动摘除、内置工具回来（用户选定策略）。
   const mcp = registerEquityMcp(ctx, {
-    apiKeyEnv: String(config.bailianApiKeyEnv || "BAILIAN_PAYG_API_KEY"),
+    apiKeyEnv: bailianApiKeyEnv,
     host: String(config.mcpHost || MCP_HOSTS.cn),
     mode: config.mcpEquity,
     budget, logger: ctx.logger, pluginName: name,
@@ -249,14 +250,22 @@ export function apply(ctx, config = {}) {
   };
   let tierRefreshing = null;
   let tierRetryTimer = null;
-  // 并发取 secToken 复用同一在途请求（按 cookie 分键）：启动、面板刷新与重登回调
-  // 并发调用 refreshTier / refreshEquities 时，只打一次 user/info.json，避免重复握手与失败放大。
+  // 并发取 secToken 复用同一在途请求，并对成功结果做 45s 短 TTL 缓存（按 cookie 分键）：
+  // 面板连续触发或 tier/权益/重登回调短间隔打 user/info.json 时避免重复握手；失败绝不缓存，保留重试语义。
+  const SEC_TOKEN_TTL_MS = 45_000;
+  let cachedSecToken = null;
   let inflightSecToken = null;
   const resolveSecToken = (cookie) => {
+    if (cachedSecToken && cachedSecToken.cookie === cookie && (Date.now() - cachedSecToken.fetchedAt) < SEC_TOKEN_TTL_MS) {
+      return Promise.resolve(cachedSecToken.token);
+    }
     if (inflightSecToken && inflightSecToken.cookie === cookie) return inflightSecToken.promise;
     const entry = {
       cookie,
-      promise: fetchSecToken(cookie, proxyFetch, refreshSignal()).finally(() => {
+      promise: fetchSecToken(cookie, proxyFetch, refreshSignal()).then((token) => {
+        cachedSecToken = { cookie, token, fetchedAt: Date.now() };
+        return token;
+      }).finally(() => {
         if (inflightSecToken === entry) inflightSecToken = null;
       }),
     };
@@ -338,16 +347,20 @@ export function apply(ctx, config = {}) {
             : fetchServiceQuotas({ cookie, secToken: sharedToken, fetchImpl: proxyFetch, signal }),
         ]);
         if (stopped) return;
+        let quotaUpdated = false;
         if (equityResult.status === "fulfilled") {
           // 成功但返回空列表（等级不含权益/接口结构变更）也要落盘：否则旧快照会一直
           // 被当成新鲜数据，把已经变化的额度继续按旧值判定。
           budget.setEquities(equityResult.value);
-          // 官方余额是唯一的挂/摘依据：回源后立刻重算，耗尽的服务当场摘掉，
-          // 让内置工具接回去（否则模型会继续调一个必然超额失败的 MCP 工具）。
-          mcp.refresh();
+          quotaUpdated = true;
         }
         if (serviceResult.status === "fulfilled" && serviceResult.value !== null) {
           budget.setServiceQuotas(serviceResult.value);
+          quotaUpdated = true;
+        }
+        if (quotaUpdated) {
+          // 两层余额都落定后再重算挂/摘，避免先按旧第一层状态误摘/误留服务。
+          mcp.refresh();
         }
       } catch { /* 保留旧数据；下轮周期或面板刷新再试 */ }
       finally { equityRefreshing = null; }
@@ -368,7 +381,8 @@ export function apply(ctx, config = {}) {
     if (typeof ctx.emit === "function") ctx.emit("llm/models-updated", providerId);
     if (typeof ctx.llm?.emitAdaptersUpdated === "function") ctx.llm.emitAdaptersUpdated();
   };
-  let probing = false;
+  let probingCount = 0;
+  let feedTriggerTimer = null;
   const refreshCatalog = (options = {}) => {
     const { foreground = false, ...rest } = options;
     const task = catalog.refresh(refreshSignal(), { probeSignal: probeSignal(), ...rest }).then((updated) => {
@@ -379,16 +393,26 @@ export function apply(ctx, config = {}) {
     // 目录部分（/models，30s 预算）与探测部分（180s）之间没有可观测的分界点，
     // 所以前台只给 task 一个短观察窗：窗内完成就用真结果，否则先回旧快照。
     // 任务本身**不取消**（探测已在跑，取消等于白花钱），完成后若目录更新则补跑一次 triggerFeed。
-    probing = true;
+    probingCount += 1;
     let timedOut = false;
+    let fgTimer = null;
+    const clearFgTimer = () => {
+      if (fgTimer !== null) {
+        clearTimeout(fgTimer);
+        fgTimer = null;
+      }
+    };
     task.then((updated) => {
       if (timedOut && updated && !stopped && feed) triggerFeed();
-    }).catch(() => {}).finally(() => { probing = false; });
+    }).catch(() => {}).finally(() => {
+      clearFgTimer();
+      probingCount = Math.max(0, probingCount - 1);
+    });
     return Promise.race([
       task,
       new Promise((r) => {
-        const t = setTimeout(() => { timedOut = true; r(false); }, FOREGROUND_REFRESH_WAIT_MS);
-        t.unref?.();
+        fgTimer = setTimeout(() => { fgTimer = null; timedOut = true; r(false); }, FOREGROUND_REFRESH_WAIT_MS);
+        fgTimer.unref?.();
       }),
     ]);
   };
@@ -403,17 +427,35 @@ export function apply(ctx, config = {}) {
     let origin;
     try { origin = ctx.get?.("webServer")?.getOrigin?.(); } catch { /* 监听未绑定 */ }
     if (!origin) { feed.run().catch(() => {}); return; }
+    let targetUrl;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.hostname === "0.0.0.0") parsed.hostname = "127.0.0.1";
+      else if (parsed.hostname === "[::]" || parsed.hostname === "::") parsed.hostname = "[::1]";
+      targetUrl = `${parsed.origin}${ROUTE_PREFIX}/feed`;
+    } catch {
+      feed.run().catch(() => {});
+      return;
+    }
     // 必须用原生 fetch 直连回环，不能走 proxyFetch（代理会把本机请求绕出去）。
     const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(60_000)]);
-    globalThis.fetch(`${origin}${ROUTE_PREFIX}/feed`, { method: "POST", signal })
+    globalThis.fetch(targetUrl, { method: "POST", signal })
+      .then((res) => res?.body?.cancel?.().catch(() => {}))
       .catch(() => { /* 触发失败等下一周期或面板手动刷新 */ });
   };
   const catalogTick = () => {
     if (stopped) return;
     refreshCatalog().catch(() => {}).then(() => {
       if (stopped || !feed) return;
-      if (typeof ctx.timeout === "function") ctx.timeout(triggerFeed, 5_000);
-      else setTimeout(triggerFeed, 5_000);
+      clearTimer(feedTriggerTimer);
+      const fire = () => { feedTriggerTimer = null; triggerFeed(); };
+      if (typeof ctx.timeout === "function") {
+        feedTriggerTimer = ctx.timeout(fire, 5_000);
+      } else {
+        const t = setTimeout(fire, 5_000);
+        t.unref?.();
+        feedTriggerTimer = t;
+      }
     });
   };
   const tierTick = () => { if (!stopped) refreshTier().catch(() => {}); };
@@ -459,7 +501,7 @@ export function apply(ctx, config = {}) {
         // 只有 lastError 里的 probe-incomplete 痕迹能说明「规格是保守推断出来的」。
         catalogError: catalog.lastError ?? null,
         // 探测是否还在后台跑：面板据此显示「规格探测中」，而不是让用户以为卡住了。
-        probing,
+        probing: probingCount > 0,
         // 面板要能看出「这把 key 到底落在哪个站点」，否则跨境 401 时无从排查。
         endpoint: route.endpoint,
         site: siteState.site,
@@ -545,7 +587,13 @@ export function apply(ctx, config = {}) {
       });
       // 严守代际：热换 Key 后旧代际探测晚到不得覆写新站点的 route / adapter / catalog。
       if (stopped || gen !== siteGen) return;
-      siteState = { site: result.site, reason: result.reason, probed: result.probed === true };
+      if (result.probed !== true) {
+        // 瞬断/两站均不可达时绝不把已验证的国际站覆写回国内站，保留现有 route/adapter/catalog。
+        const keptSite = siteState.site === "intl" || siteState.site === "cn" ? siteState.site : result.site;
+        siteState = { site: keptSite, reason: result.reason, probed: false };
+        return;
+      }
+      siteState = { site: result.site, reason: result.reason, probed: true };
       if (result.endpoint === route.endpoint) return;
       // 就地改：media tools 捕获的是这个对象本身，换新对象它们就看不见。
       Object.assign(route, deriveRoute(result.endpoint), explicitChat ? { chatEndpoint: explicitChat } : {});
@@ -555,8 +603,9 @@ export function apply(ctx, config = {}) {
       notifyCatalogUpdated();
     } catch (error) {
       if (stopped || gen !== siteGen) return;
-      siteState = { site: "cn", reason: `判定异常：${error instanceof Error ? error.message : String(error)}`, probed: false };
-      ctx.logger?.warn?.(`${name}: 站点自动判定异常，保留国内站端点（${siteState.reason}）`);
+      const keptSite = siteState.site === "intl" ? "intl" : "cn";
+      siteState = { site: keptSite, reason: `判定异常：${error instanceof Error ? error.message : String(error)}`, probed: false };
+      ctx.logger?.warn?.(`${name}: 站点自动判定异常，保留当前站点端点（${siteState.reason}）`);
     }
   };
   // 判定成功才固化；失败（断网/超时/两站点都不通）留 null 让下次重试。
@@ -638,7 +687,7 @@ export function apply(ctx, config = {}) {
       ? config.videoModels.map(String) : DEFAULT_VIDEO_MODELS;
     ctx.effect(() => {
       const disposeTools = registerMediaTools(ctx, {
-        apiKeyEnv, pluginName: name, route,
+        apiKeyEnv, bailianApiKeyEnv, pluginName: name, route,
         // 媒体工具自己发请求，绕过 adapter.stream 的门控；观察-only 时更是唯一出口。
         awaitSite: autoEndpoint ? resolveSiteForRequest : undefined,
         imageModels, videoModels,
@@ -659,65 +708,76 @@ export function apply(ctx, config = {}) {
     "qwen-token-plan-full: equity mcp");
 
   // 面板数据路由：GET status / POST refresh / POST login(±cancel)（仅同源）。
-  ctx.effect(() => {
-    const server = ctx.get?.("webServer");
-    if (server === undefined || typeof server.register !== "function") return () => {};
-    try {
-      // 所有分支（含 404/405）都必须先过守卫：DSH 的 prefix 路由不做任何鉴权，
-      // 不在这里拦就等于把面板数据与登录操作暴露给任意网页（见 route-guard.js）。
-      const trusted = trustedRouteRequestFor(server);
-      const handle = server.register({
-        kind: "prefix",
-        path: ROUTE_PREFIX,
-        async handler(req, res) {
-          if (!trusted(req)) return json(res, 403, { error: "forbidden" });
-          let sub = "";
-          try {
-            sub = new URL(req.url ?? "/", "http://localhost").pathname.slice(ROUTE_PREFIX.length).replace(/^\/+/, "");
-          } catch { /* keep "" */ }
-          if (req.method === "GET" && (sub === "" || sub === "status")) {
-            return json(res, 200, statusPayload());
-          }
-          if (req.method === "POST" && sub === "refresh") {
-            // 必须先等站点判定：判定窗口（≤15s）内点面板刷新会拿旧端点打 /models，
-            // 国际站 key 在国内站 401 → 面板显示 lastError。
-            if (autoEndpoint) await resolveSite({ force: true });
-            // 只有上次探测没探完（lastError 留了 probe-incomplete 痕迹）才重探。
-            // 点徽标就会走这条路由，无条件 reprobe 等于每开一次面板就对每个新模型
-            // 重打 11 次**真实生成**请求 —— 那是花用户的 Credits 买同一个答案。
-            const incomplete = String(catalog.lastError ?? "").includes("probe-incomplete");
-            // feed.run() 必须在 refreshCatalog() 落定之后执行，避免读到刷新前的旧目录。
-            const catalogTask = refreshCatalog({ reprobe: incomplete, foreground: true });
-            const catalogThenFeed = feed ? catalogTask.catch(() => {}).then(() => feed.run()) : catalogTask;
-            // refreshTier 与 refreshEquities 通过 resolveSecToken 自动复用同一次 user/info.json 握手。
-            await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
-            return json(res, 200, statusPayload());
-          }
-          // 补货触发端点：定时端经回环 POST 到这里，edit 跑在 HTTP 的干净异步上下文，
-          // 避开 HMR 事务的 AsyncLocalStorage 继承（见 catalogTick 注释）。
-          if (req.method === "POST" && sub === "feed") {
-            if (!feed) return json(res, 404, { error: "feed disabled" });
-            const r = await feed.run();
-            return json(res, 200, { ...statusPayload(), feedResult: r });
-          }
-          // 面板「一键登录」：开 Chrome 登录页并进入收割轮询；结果由后续 status 轮询带回。
-          if (req.method === "POST" && sub === "login") {
-            const r = await relogin.start({ auto: false });
-            return json(res, r.ok ? 200 : 502, { ...statusPayload(), login: r });
-          }
-          if (req.method === "POST" && sub === "login/cancel") {
-            relogin.cancel("用户取消了登录");
-            return json(res, 200, statusPayload());
-          }
-          return json(res, 404, { error: "not found" });
-        },
-      });
-      return typeof handle === "function" ? handle : () => { try { handle?.dispose?.(); } catch { /* best effort */ } };
-    } catch (error) {
-      ctx.logger?.warn?.(`${name}: 状态路由注册失败（${error instanceof Error ? error.message : String(error)}）`);
-      return () => {};
-    }
-  }, "qwen-token-plan-full: status route");
+  // 通过 ctx.inject(["webServer"], ...) 可选依赖注入：headless/CLI/ACP 等无 webServer
+  // 的 profile 不会阻塞整个 LLM provider 的激活。
+  const registerStatusRouteOn = (targetCtx) => {
+    targetCtx.effect(() => {
+      const server = targetCtx.get?.("webServer");
+      if (server === undefined || typeof server.register !== "function") return () => {};
+      try {
+        // 所有分支（含 404/405）都必须先过守卫：DSH 的 prefix 路由不做任何鉴权，
+        // 不在这里拦就等于把面板数据与登录操作暴露给任意网页（见 route-guard.js）。
+        const trusted = trustedRouteRequestFor(server);
+        const handle = server.register({
+          kind: "prefix",
+          path: ROUTE_PREFIX,
+          async handler(req, res) {
+            if (!trusted(req)) return json(res, 403, { error: "forbidden" });
+            let sub = "";
+            let parsedUrl = null;
+            try {
+              parsedUrl = new URL(req.url ?? "/", "http://localhost");
+              sub = parsedUrl.pathname.slice(ROUTE_PREFIX.length).replace(/^\/+/, "");
+            } catch { /* keep "" */ }
+            if (req.method === "GET" && (sub === "" || sub === "status")) {
+              return json(res, 200, statusPayload());
+            }
+            if (req.method === "POST" && sub === "refresh") {
+              // 必须先等站点判定：判定窗口（≤15s）内点面板刷新会拿旧端点打 /models，
+              // 国际站 key 在国内站 401 → 面板显示 lastError。
+              if (autoEndpoint) await resolveSite({ force: true });
+              // 未探完（incomplete）的模型本来就没写进探测缓存，刷新时会自动重探，无需清空
+              // 其他已健康探完模型的缓存（避免白花 Credits）；仅 ?reprobe=1 时全量清缓存重探。
+              const incomplete = String(catalog.lastError ?? "").includes("probe-incomplete");
+              const forceReprobe = parsedUrl?.searchParams?.get("reprobe") === "1";
+              // feed.run() 必须在 refreshCatalog() 落定之后执行，避免读到刷新前的旧目录。
+              const catalogTask = refreshCatalog({ reprobe: forceReprobe, refreshDocs: incomplete, foreground: true });
+              const catalogThenFeed = feed ? catalogTask.catch(() => {}).then(() => feed.run()) : catalogTask;
+              // refreshTier 与 refreshEquities 通过 resolveSecToken 自动复用同一次 user/info.json 握手。
+              await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
+              return json(res, 200, statusPayload());
+            }
+            // 补货触发端点：定时端经回环 POST 到这里，edit 跑在 HTTP 的干净异步上下文，
+            // 避开 HMR 事务的 AsyncLocalStorage 继承（见 catalogTick 注释）。
+            if (req.method === "POST" && sub === "feed") {
+              if (!feed) return json(res, 404, { error: "feed disabled" });
+              const r = await feed.run();
+              return json(res, 200, { ...statusPayload(), feedResult: r });
+            }
+            // 面板「一键登录」：开 Chrome 登录页并进入收割轮询；结果由后续 status 轮询带回。
+            if (req.method === "POST" && sub === "login") {
+              const r = await relogin.start({ auto: false });
+              return json(res, r.ok ? 200 : 502, { ...statusPayload(), login: r });
+            }
+            if (req.method === "POST" && sub === "login/cancel") {
+              relogin.cancel("用户取消了登录");
+              return json(res, 200, statusPayload());
+            }
+            return json(res, 404, { error: "not found" });
+          },
+        });
+        return typeof handle === "function" ? handle : () => { try { handle?.dispose?.(); } catch { /* best effort */ } };
+      } catch (error) {
+        ctx.logger?.warn?.(`${name}: 状态路由注册失败（${error instanceof Error ? error.message : String(error)}）`);
+        return () => {};
+      }
+    }, "qwen-token-plan-full: status route");
+  };
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["webServer"], (innerCtx) => registerStatusRouteOn(innerCtx));
+  } else {
+    registerStatusRouteOn(ctx);
+  }
 
   ctx.effect(() => {
     // 先定站点再拉目录：否则第一次目录刷新会打到旧站点，白跑一趟还可能覆盖成错目录。
@@ -740,13 +800,15 @@ export function apply(ctx, config = {}) {
       clearTimer(equityTimer);
       clearTimer(tierRetryTimer);
       tierRetryTimer = null;
+      clearTimer(feedTriggerTimer);
+      feedTriggerTimer = null;
     };
   }, "qwen-token-plan-full: timers");
 
   // 启动日志里的 MCP 一行：只说「有没有 Key」这个此刻确定的事实。
   // 挂/摘是异步的（要等凭据解析），这里不报服务数，免得日志与真实状态打架。
   const mcpBoot = mcp.status();
-  const bailianRef = String(config.bailianApiKeyEnv || "BAILIAN_PAYG_API_KEY");
+  const bailianRef = bailianApiKeyEnv;
   const mcpBootText = !mcpBoot.enabled
     ? (mcpBoot.reason === "no-manager" ? "关闭（宿主无 mcpManager）" : "关闭")
     : (mcpBoot.keyPresent ? `已配 Key（${bailianRef}），按余额挂/摘` : `待配 Key（${bailianRef}），当前仍走模型 API 扣 Credits`);
