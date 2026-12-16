@@ -10,25 +10,25 @@
 
 ### 中文简介
 
-面向 **DeepSeek Harness (DSH 0.2.x)** 的阿里云百炼 **Qwen Token Plan（个人版）** 全功能模型路由与权益插件，是旧版 `dsh-qwen-token-plan-cn-responses` 的完整替代品：
+面向 **DeepSeek Harness (DSH 0.2.x / 0.3.x)** 的阿里云百炼 **Qwen Token Plan（个人版）** 全功能模型路由与权益插件（已针对 **DSH 0.3.0-rc.2** 验证），是旧版 `dsh-qwen-token-plan-cn-responses` 的完整替代品：
 
-- **动态模型目录与能力探测**：内置 14 个模型 + 定时同步线上 `/v1/models`，自动探测视觉输入、输出上限与推理档位；支持国内站 / 国际站自动判定。
-- **双协议与内置工具**：千问 / DeepSeek 系走 Responses API（含 `web_search`、`code_interpreter`、`web_extractor` 等服务端内置工具），GLM 系走 Chat Completions，支持思考强度控制。
-- **百炼 MCP 权益通道**：对接 7 个百炼官方 MCP 服务，用按量付费 Key 真扣套餐权益而非消耗 Credits，按余额自动挂载/卸载。
-- **两层免费额度面板**：实时展示「服务自带免费额度 → Token Plan 权益」双层余量与当前扣减层，支持一键控制台登录同步。
-- **多模态生成工具**：内置 `qwen_generate_image`（生图，MCP/API 双通道）、`qwen_generate_speech`（语音合成自动落盘）、`qwen_generate_video`（视频异步生成与下载）。
-- **稳定与安全**：可配置空闲超时与重试策略、支持 HTTP/HTTPS 出站代理、内置 SSRF/重定向/凭据脱敏防护。
+- **动态目录快照与官方文档规格解析**：内置 14 个基座模型 + 定时同步线上 `/v1/models` + 零 token 解析阿里云百炼官方文档（支持表格 `rowspan`/`colspan` 与总览卡片，自动获取新模型 1M 上下文如 `deepseek-v4.1-flash-1214`、视觉能力与非对话模型剔除）+ 同系继承 + 能力探测（7 天 TTL、推理档位 2 路并发），原子持久化至 `~/.dsh/.qwen-token-plan-catalog-cache.json`（`0600`），重启零重探；支持国内站 / 国际站自动判定与瞬断保活。
+- **双协议与多模态支持**：千问 / DeepSeek 系走 Responses API（含 `web_search`、`code_interpreter`、`web_extractor` 等服务端内置工具），GLM 系走 Chat Completions（支持视觉多模态 `image_url`、思考强度控制、`offloaded` 图片三参沙箱路径映射与历史助手图片文本投影）。
+- **百炼 MCP 权益通道与目录补货**：对接 7 个百炼官方 MCP 服务，用按量付费 Key 真扣套餐权益而非消耗 Credits，待两层余额均落定后按余额自动挂/摘；目录补货支持 DSH 0.3 独立 `pi-ai` provider 行并按规格指纹定向回填。
+- **两层免费额度面板与 Headless 激活**：实时展示「服务自带免费额度 → Token Plan 权益」双层余量与当前扣减层，支持一键控制台登录同步；`webServer` 为可选注入，无 WebServer 的 headless/CLI/ACP profile 亦可正常激活。
+- **多模态生成工具**：内置 `qwen_generate_image`（生图，MCP/API 双通道）、`qwen_generate_speech`（语音合成自动落盘）、`qwen_generate_video`（视频异步生成、单次 30s 轮询超时与自动下载），DSH 0.3 通过 `tools.include` 按当前会话 provider 实时隔离并兼容 PTC schema。
+- **稳定与安全**：可配置空闲超时（单定时器惰性重排）与重试策略（含 `STREAM_CLOSED`）、支持 HTTP/HTTPS 出站代理（自动绕过回环与 `NO_PROXY`）、内置 HTTPS/TLS 路由守卫、SSRF/逐跳 DNS/重定向/参考图防 TOCTOU 与凭据脱敏防护。
 
 ### English Overview
 
-A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitlement plugin for **DeepSeek Harness (DSH 0.2.x)**, replacing the legacy `dsh-qwen-token-plan-cn-responses` plugin:
+A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitlement plugin for **DeepSeek Harness (DSH 0.2.x / 0.3.x)**, verified on **DSH 0.3.0-rc.2**, replacing the legacy `dsh-qwen-token-plan-cn-responses` plugin:
 
-- **Dynamic Model Catalog & Capability Probing**: Ships 14 baseline models and syncs live `/v1/models` periodically, automatically probing vision support, output ceilings, and reasoning efforts, with automatic CN/INTL endpoint detection.
-- **Dual Protocol & Server-Side Harness Tools**: Routes Qwen / DeepSeek models over the Responses API (with built-in `web_search`, `code_interpreter`, `web_extractor`, etc.) and GLM models over Chat Completions with thinking-effort control.
-- **Bailian MCP Equity Channel**: Mounts 7 official Bailian MCP services using a pay-as-you-go key so calls consume Token Plan entitlements instead of Credits, dynamically mounting/unmounting by remaining balance.
-- **Two-Layer Free Quota Panel**: Displays both Layer 1 (service free quota) and Layer 2 (Token Plan equity) balances and active deduction layer in the DSH UI, with one-click console login sync.
-- **Multimodal Generation Tools**: Registers `qwen_generate_image`, `qwen_generate_speech` (auto-saved to workspace), and `qwen_generate_video`.
-- **Resilience & Security**: Configurable idle timeout and retry policy, HTTP/HTTPS outbound proxy support, and built-in SSRF, redirect, and credential-redaction guards.
+- **Persistent Dynamic Catalog & Official Doc Spec Parsing**: Ships 14 baseline models, syncs live `/v1/models`, parses official Bailian docs at zero token cost (handling `rowspan`/`colspan` tables and model cards for 1M context on new models like `deepseek-v4.1-flash-1214`, vision support, and dynamic non-chat filtering), applies sibling inheritance + capability probing (7-day TTL, 2-way effort concurrency), persists atomically to `~/.dsh/.qwen-token-plan-catalog-cache.json` (`0600`) for zero-reprobe restarts, and supports CN/INTL auto-detection with transient outage preservation.
+- **Dual Protocol & Multimodal Support**: Routes Qwen / DeepSeek models over the Responses API (with built-in `web_search`, `code_interpreter`, `web_extractor`, etc.) and GLM models over Chat Completions (including vision `image_url`, thinking-effort control, 3-arg sandboxed `offloaded` image mapping, and assistant image projection).
+- **Bailian MCP Equity Channel & Catalog Feeding**: Mounts 7 official Bailian MCP services using a pay-as-you-go key so calls consume Token Plan entitlements instead of Credits, re-evaluating mount state after both quota layers sync; feeds new models into both aggregate and standalone DSH 0.3 `pi-ai` providers with fingerprint-guarded spec repair.
+- **Two-Layer Free Quota Panel & Headless Activation**: Displays both Layer 1 (service free quota) and Layer 2 (Token Plan equity) balances and active deduction layer in the DSH UI, with one-click console login sync; `webServer` is optional so headless/CLI/ACP profiles activate cleanly.
+- **Multimodal Generation Tools**: Registers `qwen_generate_image`, `qwen_generate_speech` (auto-saved to workspace), and `qwen_generate_video` (with 30s per-poll timeout), scoped by DSH 0.3 `tools.include` and PTC-compatible schemas.
+- **Resilience & Security**: Configurable idle timeout (debounced single timer) and retry policy (including `STREAM_CLOSED`), HTTP/HTTPS outbound proxy with loopback & `NO_PROXY` bypass, HTTPS-aware route guard, and built-in SSRF, redirect, TOCTOU-safe reference image, and credential-redaction guards.
 
 **Quick Install / 快速安装**：在 DSH **Plugins** 页粘贴 `github:Fushena/dsh-qwen-token-plan-full`，或执行 `dsh plugin --profile desktop add github:Fushena/dsh-qwen-token-plan-full`。
 
@@ -45,7 +45,7 @@ A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitleme
 github:Fushena/dsh-qwen-token-plan-full
 ```
 
-追加标签可锁定版本，如 `github:Fushena/dsh-qwen-token-plan-full#v0.3.6`。宿主会拉取仓库、装入当前 profile 并启用 bundle；开启 HMR 时刷新页面即生效，否则按宿主提示重启。
+追加标签可锁定版本，如 `github:Fushena/dsh-qwen-token-plan-full#v0.7.10`。宿主会拉取仓库、装入当前 profile 并启用 bundle；开启 HMR 时刷新页面即生效，否则按宿主提示重启。
 
 **B. 命令行**
 
@@ -68,9 +68,7 @@ dsh plugin --profile <profile> add link:/绝对路径/dsh-qwen-token-plan-full
 
 ## 前置条件与平台支持 / Prerequisites
 
-- **DSH 版本**：针对 DeepSeek Harness **0.2.2-rc.1** 开发与验证；peer 依赖
-  `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-credentials` 范围为
-  `^0.2.1-rc.5 || ^0.2.2-rc.1`（0.2.1-rc.5 至 0.2.2-rc.x 均可安装）。
+- **DSH 版本**：兼容 DeepSeek Harness **0.2.x / 0.3.x**（已针对 **0.3.0-rc.2** 开发与验证）；`engines.dsh` 与 `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-credentials` peer 依赖范围为 `>=0.2.1-rc.5 <0.4.0-0`，`webServer` 为可选依赖（headless/CLI/ACP profile 亦可正常激活）。
 - **账号**：需要阿里云百炼 **Token Plan 个人版**订阅，并在 Settings → Models 配置凭据引用
   `QWEN_TOKEN_PLAN_CN_API_KEY`；缺失时请求报 `MISSING_CREDENTIAL`。
   权益面板的精确余额另需 `BAILIAN_CONSOLE_COOKIE`（`~/.dsh/.env` 或环境变量）；
@@ -96,12 +94,12 @@ dsh plugin --profile <profile> add link:/绝对路径/dsh-qwen-token-plan-full
 
 | 能力 | 旧插件 0.1.9 | 本插件 |
 |---|---|---|
-| 模型目录 | 编译期冻结（2026-09-04 快照，9 个） | **动态**：出厂 14 个 + 每 30 分钟拉取线上 `/v1/models` 合并，新模型自动出现 |
-| dsh-llm 协议 | 面向 0.1.x（tool-result 内嵌块），0.2.x 上多轮工具对话会 400 | 面向 0.2.1：`role:"tool"` 独立消息 → `function_call_output` / chat `tool_call_id`，同时兼容 0.1.x 形状 |
+| 模型目录 | 编译期冻结（2026-09-04 快照，9 个） | **动态快照**：出厂 14 个 + 每 30 分钟拉取线上 `/v1/models` + 百炼官方文档零 token 规格解析（自动 1M 上下文与非对话过滤）+ 同系继承 + 能力探测，快照原子持久化跨重启复用 |
+| dsh-llm 协议 | 面向 0.1.x（tool-result 内嵌块），0.2.x 上多轮工具对话会 400 | 全面适配 0.2.x / 0.3.x：`role:"tool"` 独立消息、`developer` 消息、`offloaded` 图片三参沙箱路径映射、GLM 视觉多模态 `image_url`，同时兼容 0.1.x 形状 |
 | 图片生成 | 无 | **`qwen_generate_image` 工具**：qwen-image-3.0-pro / wan2.7-image(-pro)，自动下载到会话工作目录。**双通道**：配了百炼按量付费 Key 就走 MCP 真扣套餐权益额度，否则回落模型 API 花 Credits |
-| Harness 权益 | 用不上（专属 Key 只扣 Credits） | **MCP 权益通道**：6 个百炼 MCP 服务覆盖 7 项权益，按余额挂/摘，面板逐项标注消耗来源 |
-| 视频生成 | 无 | **`qwen_generate_video` 工具**：wan3.0-video 异步任务 + 轮询 + 自动下载 mp4；`duration` 3-15 秒（默认 5 秒，Credits 随时长增加） |
-| 版本豁免 | 需要（peerDeps 只到 0.1.x） | 不需要（peerDeps 覆盖 0.2.1-rc.5 至 0.2.2-rc.x） |
+| Harness 权益 | 用不上（专属 Key 只扣 Credits） | **MCP 权益通道**：7 个百炼 MCP 服务覆盖 7 项权益，按两层余额自动挂/摘，面板逐项标注消耗来源 |
+| 视频生成 | 无 | **`qwen_generate_video` 工具**：wan3.0-video 异步任务 + 轮询（单次 30s 超时防挂起）+ 自动下载 mp4；`duration` 3-15 秒（默认 5 秒，Credits 随时长增加） |
+| 版本豁免 | 需要（peerDeps 只到 0.1.x） | 不需要（`engines.dsh` 与 peerDeps 覆盖 `>=0.2.1-rc.5 <0.4.0-0`，即 DSH 0.2.x 与 0.3.x） |
 
 聊天能力与旧插件一致：千问/DeepSeek 系走 Responses API（服务端内置工具 web_search、code_interpreter、web_extractor、web_search_image、image_search，`harness: auto` 按模型能力取交集）；GLM 系走 Chat Completions（enable_thinking + reasoning_effort，未知 GLM 自动禁用 none 档，因服务端强制思考）。
 
@@ -116,7 +114,7 @@ dsh plugin --profile <profile> add link:/绝对路径/dsh-qwen-token-plan-full
 | `apiKeyEnv` | `QWEN_TOKEN_PLAN_CN_API_KEY` | 凭据引用名（DSH 凭据服务 → 环境变量） |
 | `endpoint` / `chatEndpoint` | `auto` / 由 endpoint 派生 | Responses / Chat 端点。`auto` = 启动时并发探测国内站与国际站，谁认这把 key 用谁（见「不同地区访问」）；写死 URL 则跳过探测 |
 | `requestTimeoutMs` | `120000` | **空闲**超时（多久没有新字节算卡死），不是总时长。跨境静默窗口更长，故从 60s 抬到 120s；最小 1000 |
-| `retryPolicy` | `{mode:"normal",maxRetries:2,backoff:{initialDelayMs:1000,maxDelayMs:10000,jitterRatio:0.1}}` | 请求重试策略，交给宿主 `llm-retry` 执行。DSH 默认 5 次，跨境会把一次抖动放大成分钟级假死，故降到 2 次 |
+| `retryPolicy` | `{mode:"normal",maxRetries:2,retryableCodes:[...,"STREAM_CLOSED"],backoff:{initialDelayMs:1000,maxDelayMs:10000,jitterRatio:0.1}}` | 请求重试策略，交给宿主 `llm-retry` 执行。默认降到 2 次并纳入 `STREAM_CLOSED`，避免跨境抖动放大为长假死或断流不重试 |
 | `harness` | `auto` | `auto`/`none`/逗号列表（如 `web_search,web_extractor`） |
 | `mediaTools` | `true` | 关掉则不注册图片/视频工具 |
 | `bailianApiKeyEnv` | `BAILIAN_PAYG_API_KEY` | **百炼按量付费 Key** 的凭据引用名（`sk-`/`sk-ws-` 开头）。Harness 权益只认这把 key；Token Plan 专属 key（`sk-sp-`）打 MCP 一律 401，只会扣 Credits。没配就整条通道不挂，面板如实标「Credits」 |
@@ -128,7 +126,7 @@ dsh plugin --profile <profile> add link:/绝对路径/dsh-qwen-token-plan-full
 | `excludeModels` | `[]` | 按 id 或前缀排除 |
 | `catalogRefreshMinutes` | `30` | 动态目录刷新周期 |
 | `harnessBudget` | 开启 | 权益调用预算；`false` 或 `{disabled:true}` 完全关闭（工具不限次）。额度优先取控制台真实余额，不可用时退回官方周期配额−本地计数；`equityFreshMinutes` 默认 15 |
-| `proxy` | 出站代理（控制台网关、模型请求、媒体下载同步生效）。留空读 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`；`none`/`off`/`direct` 强制直连；仅支持 http/https（socks 不支持） |
+| `proxy` | 出站代理（控制台网关、模型请求、媒体下载同步生效）。留空读 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`（遇 `socks5://` 等不支持协议会跳过续查下一变量）；`none`/`off`/`direct` 强制直连；自动绕过回环地址与 `NO_PROXY` 列表 |
 | `tier` | `auto` | 网关不可达时的兜底等级：`lite`/`essential`/`standard`/`pro` |
 | `tierRefreshHours` | `1` | 等级/配额刷新周期（小时） |
 | `consoleCookieEnv` | `BAILIAN_CONSOLE_COOKIE` | 控制台 Cookie 的凭据名（~/.dsh/.env 或环境变量） |
@@ -405,9 +403,14 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 - 第①层是账号级试用额度，**不随订阅周期清零**；跨实例合并时两层各自比新鲜度
   （来自不同接口，任一层失败不该让另一层的快照作废）。
 
-## 未知新模型的推断规格
+## 未知新模型的规格解析与推断
 
-线上出现目录没有的 id 时按家族推断保守规格：`glm*` → Chat 路、档位 low/high/max（无 none）；`deepseek*` → Responses、none/low/high/max、ctx 163840；`qwen*` → Responses、none/low/medium/xhigh、带全部内置工具；其余 → Responses、ctx 131072。规格不准时用 `models` 配置覆盖。
+线上 `/v1/models` 出现内置目录未收录的模型时，按四级优先级自动适配（并随动态快照持久化至 `~/.dsh/.qwen-token-plan-catalog-cache.json`）：
+
+1. **官方百炼文档规格解析**（零 token）：直接解析 `text-generation-model` / `deepseek-api` / `models` 页面表格（含 `rowspan`/`colspan` 与单格多 ID）和总览卡片，获取真实上下文窗口（如 `deepseek-v4.1-flash-1214` 的 1M 上下文与 393,216 输出）、视觉输入、思考与内置工具支持，并动态过滤非对话模型；
+2. **同系列基座继承**：即使文档不可达，带日期新快照（如 `deepseek-v4.1-flash-1214`）自动继承同系已知基座模型的已验证规格；
+3. **在线能力探测**（Responses 模型）：按最小请求探测图像输入、推理档位（2 路并发）与输出上限，完整结果缓存 7 天并随快照跨重启复用（GLM Chat 路线不发 `/responses` 探测）；
+4. **家族保守推断兜底**：`glm*` → Chat 路（1M / 131K、档位 `low/high/max`）；`deepseek-v4.1+` / `v4-flash` / `v5+` → Responses 1M / 384K（老 V4 预览保持 163,840）；`qwen*` → Responses 1M + 服务端内置工具；`kimi*`/`minimax*` → Responses 1M；其余 → Responses 131,072。规格仍需定制时可用 `models` 配置覆盖。
 
 ## 已知边界
 
