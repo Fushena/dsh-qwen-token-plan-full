@@ -11,6 +11,7 @@ import { fetchSecToken, fetchTierInfo, fetchEquityInfo, fetchServiceQuotas, read
 import { ReloginFlow } from "./lib/relogin.js";
 import { createProxyFetch, redactProxyUrl } from "./lib/proxy.js";
 import { trustedRouteRequest } from "./lib/route-guard.js";
+import { handleCredentialRoute } from "./lib/credential-route.js";
 import { SITE_ENDPOINTS, deriveRoute, isAutoEndpoint, detectSite } from "./lib/site.js";
 import { registerEquityMcp, equityChannel, MCP_HOSTS } from "./lib/mcp-equity.js";
 
@@ -775,6 +776,32 @@ export function apply(ctx, config = {}) {
             if (req.method === "POST" && sub === "login/cancel") {
               relogin.cancel("用户取消了登录");
               return json(res, 200, statusPayload());
+            }
+            if (sub === "credentials") {
+              return await handleCredentialRoute({
+                req,
+                res,
+                url: parsedUrl,
+                ctx,
+                pluginName: name,
+                logger: ctx.logger,
+                entries: [
+                  { id: "primary", ref: apiKeyEnv, required: true, kind: "token-plan" },
+                  { id: "bailian-mcp", ref: bailianApiKeyEnv, required: false, kind: "bailian-mcp" },
+                ],
+                onChanged(ref) {
+                  if (stopped) return;
+                  if (ref === apiKeyEnv) {
+                    if (!autoEndpoint) catalogTick();
+                    else if (typeof ctx.on !== "function") {
+                      resolveSite({ force: true }).then(() => { if (!stopped) catalogTick(); }).catch(() => {});
+                    }
+                  }
+                  if (ref === bailianApiKeyEnv) {
+                    mcp.rearm?.();
+                  }
+                },
+              });
             }
             return json(res, 404, { error: "not found" });
           },

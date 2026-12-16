@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Qwen Token Plan Full",
-    "description": "Qwen Token Plan full-routing plugin for DSH 0.2.x / 0.3.x: persistent dynamic catalog with official doc spec parsing, Responses & multimodal Chat, 7 Bailian MCP equity channels, two-layer quota panel, and image/speech/video tools."
+    "description": "Connects Alibaba Cloud Bailian Qwen Token Plan models, web search & code interpreter, Bailian MCP equity tools, two-layer quota tracking, and image/speech/video tools.",
+    "detail": "locale/detail.en.md"
   }
 }

@@ -458,6 +458,13 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
 
+## v0.7.13（2026-12-16，插件页精简简介与 API Key 安全隔离配置窗口）
+
+- **插件页简介精简**：精简 `package.json` 与 `locale/{zh,en}.json` 中的简介文案，并新增 `locale/detail.{zh,en}.md`（通过 DSH 原生 `meta.detail` 挂载），插件列表与详情页只展示清晰简洁的核心功能说明，不再平铺长篇开发文档。
+- **插件页内置 API Key 配置窗口（`plugins.bundle.config`）**：
+  - `lib/client.js` / `lib/credential-route.js` / `index.js`：在 DSH 插件详情页提供本插件专属的 API Key 录入卡片（支持千问 Token Plan API Key 与可选的百炼按量付费 MCP 权益 Key）；输入/粘贴时明文可见便于核对，点击「保存」后立即清空页面草稿并收起为固定掩码 `••••••••••••`，密钥通过宿主 `ctx.credentials.set/unset` 隔离存入 DSH 凭据库并热生效；接口受同源守卫、凭据名白名单与 JSON 请求校验保护，绝不回传明文或落盘至插件配置。
+  - **验证**：新增 `test/plugin-credentials.test.mjs`（5 项用例），21 个测试文件 + `client-smoke.mjs` 全部通过。
+
 ## v0.7.12（2026-12-16，Token 深度节流、DSH 0.3.0-rc.3 全面适配与原生主题体验升级）
 
 - **大幅降低日常与后台 Token 消耗**：
