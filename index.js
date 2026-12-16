@@ -20,7 +20,7 @@ const DEFAULT_VIDEO_MODELS = ["wan3.0-video"];
 const ROUTE_PREFIX = "/qwen-token-plan-full";
 
 export const name = "dsh-qwen-token-plan-full";
-export const inject = ["llm", "tools", "timer", "credentials"];
+export const inject = ["llm", "timer", "credentials"];
 
 // DSH settings discover credential inputs through the Config schema's role.
 export const Config = z.object({
@@ -41,8 +41,12 @@ export const Config = z.object({
   // auto = 有 Key 就挂全部权益服务；off = 完全不挂；也可显式列服务名（逗号分隔）。
   mcpEquity: z.any().default("auto")
     .description("权益 MCP 通道：auto（有 Key 就挂）/ off（不挂）/ 显式服务名列表，如 TextGenerateImage,EnhancedSearch。"),
+  mcpToolLoading: z.union(["on-demand", "eager"]).default("on-demand")
+    .description("权益 MCP 工具加载模式：on-demand（默认，按需加载，显著减少每轮请求的工具 schema Token 消耗）/ eager（启动即全量注入）。"),
   mcpHost: z.string().default(MCP_HOSTS.cn)
     .description("MCP 服务基址。默认百炼 DashScope；千问 AI 平台 One Key 用 https://maas.qianwenaiapi.com。"),
+  promptCacheKey: z.boolean().default(true)
+    .description("是否为同一会话发送确定性脱敏 prompt_cache_key 以提高前缀 KV Cache 命中率（上游不识别时自动无感降级重试）。"),
   // 官方抵扣顺序是「服务自带免费额度 → Token Plan 附赠权益 → 88 折后付费」。
   // 只读第二层会看到「20/20 满格」而误判调用没走通（2026-11-23 实测），故两层都拉。
   // false 时只拉第二层（省两次控制台请求），面板退回单层显示。
@@ -175,6 +179,7 @@ export function apply(ctx, config = {}) {
     apiKeyEnv: bailianApiKeyEnv,
     host: String(config.mcpHost || MCP_HOSTS.cn),
     mode: config.mcpEquity,
+    toolLoading: config.mcpToolLoading,
     budget, logger: ctx.logger, pluginName: name,
     allowedProviders: watched,
     providerOfExec: (exec) => {
@@ -202,10 +207,13 @@ export function apply(ctx, config = {}) {
     signal: lifetime.signal,
   });
 
+  let resolveSiteForRequestRef = null;
   const adapter = new QwenTokenPlanAdapter({
     ctx, catalog, providerId, displayName, apiKeyEnv,
     endpoint: route.endpoint, chatEndpoint: route.chatEndpoint, harnessMode,
     pluginName: name, budget, mcp, fetchImpl: proxyFetch,
+    awaitSite: autoEndpoint ? () => resolveSiteForRequestRef?.() : undefined,
+    promptCacheKey: config.promptCacheKey !== false,
     // 两个跨境旋钮必须真的传下去：不传就是恒 60s + 宿主默认 5 次重试（2026-11-17 修复）。
     requestTimeoutMs: config.requestTimeoutMs,
     retryPolicy: config.retryPolicy,
@@ -217,6 +225,9 @@ export function apply(ctx, config = {}) {
       displayName,
       settingsNs: ctx.fiber.entry?.options.id ?? "qwen-token-plan-full",
       settingsPath: [],
+      declared: false,
+      defaultBaseURL: route.endpoint,
+      nativeAuth: { env: [apiKeyEnv], oauth: false },
     }]);
   }
 
@@ -646,6 +657,7 @@ export function apply(ctx, config = {}) {
   };
   /** 供请求路径用：冷却期内 resolveSite 自己会直接放行，不拿探测预算压住用户这一轮。 */
   const resolveSiteForRequest = () => resolveSite();
+  resolveSiteForRequestRef = resolveSiteForRequest;
 
   // 热换 Key（CN ↔ INTL）后必须重置 siteResolved 并重探站点，否则 siteResolved 永久短路、
   // 跨站持续报不可重试 401 AUTH。
@@ -669,38 +681,39 @@ export function apply(ctx, config = {}) {
     }, "qwen-token-plan-full: site credential watcher");
   }
 
-  // 判定必须挡在**第一个模型请求之前**：国际站 key 在国内站一律 401，而 401 不在
-  // 可重试码里（DEFAULT_RETRYABLE_CODES），漏一轮就是整轮直接失败、llm-retry 也不救。
-  // 只在 auto 且还没判完时等，正常路径零额外开销；探测失败也放行（绝不因为探测卡住而拒绝服务）。
-  if (autoEndpoint) {
-    const originalStream = adapter.stream.bind(adapter);
-    adapter.stream = async function* gatedStream(options) {
-      await resolveSiteForRequest();
-      yield* originalStream(options);
-    };
-  }
+  // 站点门控已内置到 QwenTokenPlanAdapter 的 prepareCall() 与 stream()（通过 awaitSite），
+  // 保证 DSH 0.3 的 prepareCall 路径与 0.2 的 stream 路径均在首轮请求前完成站点判定。
 
-  if (config.mediaTools !== false && (typeof ctx.tools?.include === "function" || typeof ctx.tools?.register === "function")) {
+  if (config.mediaTools !== false) {
     const imageModels = Array.isArray(config.imageModels) && config.imageModels.length
       ? config.imageModels.map(String) : DEFAULT_IMAGE_MODELS;
     const videoModels = Array.isArray(config.videoModels) && config.videoModels.length
       ? config.videoModels.map(String) : DEFAULT_VIDEO_MODELS;
-    ctx.effect(() => {
-      const disposeTools = registerMediaTools(ctx, {
-        apiKeyEnv, bailianApiKeyEnv, pluginName: name, route,
-        // 媒体工具自己发请求，绕过 adapter.stream 的门控；观察-only 时更是唯一出口。
-        awaitSite: autoEndpoint ? resolveSiteForRequest : undefined,
-        imageModels, videoModels,
-        defaultImageModel: String(config.defaultImageModel || imageModels[0]),
-        defaultVideoModel: String(config.defaultVideoModel || videoModels[0]),
-        providerId, acceptProviders: watchedProviders, fetchImpl: proxyFetch,
-        logger: ctx.logger,
-        budget,
-        // 生图双通道：权益额度还有且 MCP 连通就走 MCP（扣权益），否则回落模型 API（扣 Credits）。
-        mcp,
-      });
-      return () => { try { disposeTools(); } catch { /* best effort */ } };
-    }, "qwen-token-plan-full: media tools");
+    const registerMediaOn = (targetCtx) => {
+      targetCtx.effect(() => {
+        const toolsSvc = targetCtx.get?.("tools") ?? targetCtx.tools;
+        if (typeof toolsSvc?.include !== "function" && typeof toolsSvc?.register !== "function") return () => {};
+        const disposeTools = registerMediaTools(targetCtx, {
+          apiKeyEnv, bailianApiKeyEnv, pluginName: name, route,
+          // 媒体工具自己发请求，绕过 adapter.stream 的门控；观察-only 时更是唯一出口。
+          awaitSite: autoEndpoint ? resolveSiteForRequest : undefined,
+          imageModels, videoModels,
+          defaultImageModel: String(config.defaultImageModel || imageModels[0]),
+          defaultVideoModel: String(config.defaultVideoModel || videoModels[0]),
+          providerId, acceptProviders: watchedProviders, fetchImpl: proxyFetch,
+          logger: ctx.logger,
+          budget,
+          // 生图双通道：权益额度还有且 MCP 连通就走 MCP（扣权益），否则回落模型 API（扣 Credits）。
+          mcp,
+        });
+        return () => { try { disposeTools(); } catch { /* best effort */ } };
+      }, "qwen-token-plan-full: media tools");
+    };
+    if (typeof ctx.inject === "function") {
+      ctx.inject(["tools"], (innerCtx) => registerMediaOn(innerCtx));
+    } else {
+      registerMediaOn(ctx);
+    }
   }
 
   // MCP 权益通道的生命周期交给 Cordis：热切换/卸载时撤 guard、摘服务，不留悬挂工具。
