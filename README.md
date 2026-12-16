@@ -2,6 +2,7 @@
 
 **千问 Token Plan 全能版 · Qwen Token Plan Full-Routing Plugin for DeepSeek Harness (DSH 0.2.x / 0.3.x)**
 
+[![npm](https://img.shields.io/npm/v/dsh-qwen-token-plan-full?style=flat-square)](https://www.npmjs.com/package/dsh-qwen-token-plan-full)
 [![Release](https://img.shields.io/github/v/release/Fushena/dsh-qwen-token-plan-full?style=flat-square)](https://github.com/Fushena/dsh-qwen-token-plan-full/releases)
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x%20%7C%200.3.x-blue?style=flat-square)](#前置条件与平台支持--prerequisites)
 [![License](https://img.shields.io/github/license/Fushena/dsh-qwen-token-plan-full?style=flat-square)](./LICENSE)
@@ -30,27 +31,27 @@ A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitleme
 - **Multimodal Generation Tools**: Registers `qwen_generate_image`, `qwen_generate_speech` (auto-saved to workspace), and `qwen_generate_video` (with 30s per-poll timeout), scoped by DSH 0.3 `tools.include` and PTC-compatible schemas.
 - **Resilience & Security**: Configurable idle timeout (debounced single timer) and retry policy (including `STREAM_CLOSED`), HTTP/HTTPS outbound proxy with loopback & `NO_PROXY` bypass, HTTPS-aware route guard, and built-in SSRF, redirect, TOCTOU-safe reference image, and credential-redaction guards.
 
-**Quick Install / 快速安装**：在 DSH **Plugins** 页粘贴 `github:Fushena/dsh-qwen-token-plan-full`，或执行 `dsh plugin --profile desktop add github:Fushena/dsh-qwen-token-plan-full`。
+**Quick Install / 快速安装**：在 DSH **Plugins** 页直接输入包名 `dsh-qwen-token-plan-full`（走 npm / 国内 `npmmirror`，免 Git），或执行 `dsh plugin --profile desktop add dsh-qwen-token-plan-full`。
 
 ---
 
 ## 如何安装 / Installation
 
-三种方式任选其一，装完 bundle 默认启用。发布标签见 <https://github.com/Fushena/dsh-qwen-token-plan-full/tags>。
+三种方式任选其一，装完 bundle 默认启用。已发布至 [npm](https://www.npmjs.com/package/dsh-qwen-token-plan-full)；发布标签与 `.tgz` 预打包文件见 <https://github.com/Fushena/dsh-qwen-token-plan-full/releases>。
 
-**A. 插件页（推荐，Desktop 与 Web 通用）**
-打开侧边栏 **Plugins** 页或 **Settings → Plugins**，在安装对话框粘贴 git 地址：
+**A. 插件页（推荐，Desktop 与 Web 通用，无需本地 Git）**
+打开侧边栏 **Plugins** 页或 **Settings → Plugins**，点击「添加插件」并输入 npm 包名：
 
 ```
-github:Fushena/dsh-qwen-token-plan-full
+dsh-qwen-token-plan-full
 ```
 
-追加标签可锁定版本，如 `github:Fushena/dsh-qwen-token-plan-full#v0.7.10`。宿主会拉取仓库、装入当前 profile 并启用 bundle；开启 HMR 时刷新页面即生效，否则按宿主提示重启。
+DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.11`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.11`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
 
 **B. 命令行**
 
 ```sh
-dsh plugin --profile <profile> add github:Fushena/dsh-qwen-token-plan-full
+dsh plugin --profile <profile> add dsh-qwen-token-plan-full
 ```
 
 `<profile>` 换成宿主实际运行的 profile —— Desktop 一般为 `desktop`（会话内 `echo $DSH_PROFILE` 可见）。装错 profile（比如 Desktop 却装进 `web`）会导致插件在你的应用里不可见。
@@ -64,7 +65,7 @@ dsh plugin --profile <profile> add link:/绝对路径/dsh-qwen-token-plan-full
 
 或让 DSH agent 调用 `plugin_manager` → `install_bundle`，`target` 填 clone 目录的绝对路径。
 
-**装完之后**：在 Settings → Models 配置凭据引用 `QWEN_TOKEN_PLAN_CN_API_KEY`（见下文前置条件），再在模型选择器里选本 provider。更新：重装更新的标签，或重跑同一条 `add` 命令。
+**装完之后**：在 Settings → Models 配置凭据引用 `QWEN_TOKEN_PLAN_CN_API_KEY`（见下文前置条件），再在模型选择器里选本 provider。更新：直接在 DSH 插件页点「检查更新 / 升级」，或执行 `dsh plugin --profile <profile> add dsh-qwen-token-plan-full@latest`。
 
 ## 前置条件与平台支持 / Prerequisites
 
@@ -454,6 +455,11 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.11（2026-12-16，正式发布至 npm 与市场元信息完善）
+
+- `package.json`：补齐 `author`、`keywords`（含 `dsh-plugin`、`deepseek-harness`）、`repository`、`homepage`、`bugs` 与 `publishConfig`（`registry: https://registry.npmjs.org/`、`access: public`），正式上架 npm 公共仓库 `dsh-qwen-token-plan-full`（支持 DSH 国内 `npmmirror` 免 Git 直装、安装前预览与内置一键升级）。
+- `README.md` 与 Release：更新安装说明与 npm 徽标，首选直接输入包名 `dsh-qwen-token-plan-full` 安装，并在 GitHub Release 同步附带 `dsh-qwen-token-plan-full-0.7.11.tgz` 预打包附件。
 
 ## v0.7.10（2026-12-16，全量深度审计修复与稳定性优化）
 
