@@ -1,4 +1,4 @@
 - **Model access**: Automatically syncs Bailian Qwen Token Plan models with CN/Intl endpoint detection, Responses & multimodal Chat, and reasoning effort levels.
 - **Built-in & MCP equity tools**: Supports web search and code interpreter; adding a Bailian pay-as-you-go key unlocks 7 Bailian MCP equity channels that consume free quotas before Credits.
 - **Media generation**: Provides image generation, text-to-speech (TTS), and video generation tools.
-- **Live quota panel**: Shows remaining plan balance and two-layer free benefit quotas in the composer bar with automatic quota-aware switching.
+- **Live quota panel**: Shows plan balance and two-layer free benefit quotas with quota-aware switching; cookie-free via Aliyun OAuth or AK/SK.

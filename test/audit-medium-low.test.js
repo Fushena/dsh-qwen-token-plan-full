@@ -11,8 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { probeModelCapabilities, clearProbeCache } from '../lib/capability-probe.js';
 import { DynamicCatalog } from '../lib/catalog.js';
 import { asrSecondsFromResult, MCP_HOSTS, registerEquityMcp } from '../lib/mcp-equity.js';
-import { ReloginFlow, updateEnvFile } from '../lib/relogin.js';
-import { readConsoleCookie } from '../lib/gateway.js';
+import { QwenConsoleAuth, loadOAuthSession, saveOAuthSession } from '../lib/console-auth.js';
 import { registerMediaTools } from '../lib/media-tools.js';
 import { CatalogFeed } from '../lib/catalog-feed.js';
 import { detectSite } from '../lib/site.js';
@@ -105,69 +104,37 @@ test('#7 & #17: asrSecondsFromResult avoids double-counting & metadata inflation
   mcp.dispose();
 });
 
-test('#8 & #9: ReloginFlow creates ~/.dsh, updates stale env, deduplicates start(), and stops cleanly on dispose()', async () => {
-  const { home, restore } = isolateHome('qtpf-relogin-ml-');
-  const prevEnv = process.env.TEST_STALE_COOKIE;
+test('#8 & #9: QwenConsoleAuth deduplicates start(), isolates OAuth file with 0600, and stops cleanly on dispose()', async () => {
+  const { home, restore } = isolateHome('qtpf-oauth-ml-');
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = path.join(home, '.dsh');
   try {
-    // ~/.dsh 尚未创建时 updateEnvFile 不报 ENOENT
+    const storeFile = path.join(home, '.dsh', '.qwen-token-plan-oauth.json');
     assert.equal(fs.existsSync(path.join(home, '.dsh')), false);
-    updateEnvFile('TEST_STALE_COOKIE', 'ticket=fresh1');
-    assert.ok(fs.readFileSync(path.join(home, '.dsh', '.env'), 'utf8').includes('TEST_STALE_COOKIE=ticket=fresh1'));
+    assert.equal(saveOAuthSession('domestic', { refreshToken: 'rt-1', accessToken: 'at-1', accessTokenExpiresAt: Date.now() + 60_000 }, storeFile), true);
+    assert.equal(fs.statSync(storeFile).mode & 0o777, 0o600);
+    assert.equal(loadOAuthSession('domestic', storeFile)?.refreshToken, 'rt-1');
 
-    // 过期环境变量存在时，#persist 同步更新 process.env，避免 readConsoleCookie 继续被遮蔽
-    process.env.TEST_STALE_COOKIE = 'ticket=stale';
-    let onSuccessCalls = 0;
-    const bridgeCalls = { open: 0, close: [] };
-    let resolveOpen;
-    const bridge = {
-      available: () => true,
-      open: () => new Promise((r) => { bridgeCalls.open += 1; resolveOpen = r; }),
-      close: async (id) => { bridgeCalls.close.push(id); },
-      hasTab: async () => true,
-      findConsoleTab: async () => null,
-      harvestCookie: async () => null,
-      launch: async () => true,
-    };
-    const flow = new ReloginFlow({
-      ctx: { timeout: () => () => {} },
-      cookieEnv: 'TEST_STALE_COOKIE',
-      bridge,
-      onSuccess: () => { onSuccessCalls += 1; },
+    let openCalls = 0;
+    const auth = new QwenConsoleAuth({
+      storeFile,
+      openBrowser: async () => { openCalls += 1; return true; },
     });
-    // 并发两次 start() 只开一次标签
-    const p1 = flow.start();
-    const p2 = flow.start();
-    assert.equal((await p2).already, true);
-    await new Promise((r) => setImmediate(r));
-    // 在 open 返回前 dispose() → 返回后立即关闭无主标签，不建立会话
-    flow.dispose();
-    resolveOpen(77);
-    const r1 = await p1;
-    assert.equal(r1.ok, false);
-    assert.equal(bridgeCalls.open, 1);
-    assert.deepEqual(bridgeCalls.close, [77]);
-    assert.equal(onSuccessCalls, 0);
+    const r1 = await auth.start({ openBrowser: true });
+    const r2 = await auth.start({ openBrowser: true });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.state, 'waiting');
+    assert.equal(r2.ok, true);
+    assert.equal(r2.authorizeUrl, r1.authorizeUrl, '重复 start() 应复用在途 OAuth 回环服务');
+    assert.equal(openCalls, 1, '不应重复打开多个浏览器窗口');
 
-    // 静默收割走 #persist 后，stale process.env 应被新值覆盖
-    const flow2 = new ReloginFlow({
-      ctx: { timeout: () => () => {} },
-      cookieEnv: 'TEST_STALE_COOKIE',
-      bridge: {
-        available: () => true,
-        open: async () => 99,
-        close: async () => {},
-        hasTab: async () => true,
-        findConsoleTab: async () => 88,
-        harvestCookie: async () => 'ticket=brandnew',
-        launch: async () => true,
-      },
-    });
-    const r2 = await flow2.start();
-    assert.equal(r2.silent, true);
-    assert.equal(readConsoleCookie('TEST_STALE_COOKIE'), 'ticket=brandnew');
+    auth.dispose();
+    assert.equal(auth.state().state, 'cancelled');
+    const afterDispose = await auth.start({ openBrowser: false });
+    assert.equal(afterDispose.ok, false);
   } finally {
-    if (prevEnv === undefined) delete process.env.TEST_STALE_COOKIE;
-    else process.env.TEST_STALE_COOKIE = prevEnv;
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
     restore();
   }
 });

@@ -129,10 +129,10 @@ assert.ok(planJson.includes('standard'), 'plan 面板显示等级');
 assert.ok(planJson.includes('qtpf-big'), 'plan 面板含剩余大数字');
 assert.ok(planJson.includes('"aria-label":"套餐剩余"'), 'plan 面板 dialog 标签正确');
 assert.ok(planJson.includes('18900'), 'plan 面板含折算剩余 Credits');
-// 一键登录常驻：Cookie 有效（source=gateway）时按钮也在，说明行是常态提示。
-assert.ok(planJson.includes('qtpf-login'), 'plan 面板常驻登录区块');
-assert.ok(planJson.includes('🔑 一键登录'), 'Cookie 有效时登录按钮仍显示');
-assert.ok(planJson.includes('登录完成即自动更新 Cookie'), '常态提示文案正确');
+// 授权登录常驻：已同步（source=gateway）时按钮也在，说明行提示免 Cookie OAuth 授权。
+assert.ok(planJson.includes('qtpf-login'), 'plan 面板常驻授权区块');
+assert.ok(planJson.includes('🔑 授权登录'), '正常状态显示 OAuth 授权按钮');
+assert.ok(planJson.includes('阿里云 OAuth 授权'), '常态提示文案正确');
 
 const budgetJson = renderWith('budget').json;
 // 负向断言只看面板本体（徽标 title 悬浮说明仍保留额度摘要，不属于面板）。
@@ -173,20 +173,20 @@ const litePanel = liteJson.slice(liteJson.indexOf('qtpf-panel'));
 assert.ok(liteJson.includes('Lite / Essential 套餐不含下列权益'), 'lite 等级显示升级提示');
 assert.ok(!litePanel.includes('95/100次'), 'lite 面板不列权益配额');
 
-// Cookie 失效（source=builtin）：登录按钮带失效提示。
+// 尚未授权/兜底（source=builtin）：登录按钮带授权提示。
 const stale = structuredClone(STATUS);
 stale.tier.source = 'builtin';
 const staleJson = renderWith('plan', stale).json;
-assert.ok(staleJson.includes('控制台 Cookie 已失效'), '兜底等级显示失效提示');
-assert.ok(staleJson.includes('🔑 一键登录'), '失效时登录按钮可点');
+assert.ok(staleJson.includes('尚未授权额度查询'), '兜底等级显示授权提示');
+assert.ok(staleJson.includes('🔑 授权登录'), '未授权时授权按钮可点');
 
 // 登录会话进行中：显示等待文案 + 取消，不显示登录按钮。
 const waitingStatus = structuredClone(STATUS);
 waitingStatus.relogin = { state: 'waiting', startedAt: Date.now() };
 const waitingJson = renderWith('plan', waitingStatus).json;
-assert.ok(waitingJson.includes('等待登录完成'), 'waiting 显示等待文案');
+assert.ok(waitingJson.includes('等待浏览器完成阿里云授权'), 'waiting 显示等待文案');
 assert.ok(waitingJson.includes('取消'), 'waiting 提供取消按钮');
-assert.ok(!waitingJson.includes('🔑 一键登录'), 'waiting 时不显示登录按钮');
+assert.ok(!waitingJson.includes('🔑 授权登录'), 'waiting 时不显示授权按钮');
 
 const closedJson = renderWith(null).json;
 assert.ok(closedJson.includes('◔ 套餐剩余 42.0%'), '套餐徽标文案保留');

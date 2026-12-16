@@ -16,9 +16,8 @@ import { responsesToDshChunks } from "../lib/responses-sse.js";
 import { chatToDshChunks } from "../lib/chat.js";
 import { QwenTokenPlanAdapter } from "../lib/adapter.js";
 import { normalizeHarnessMode } from "../lib/harness.js";
-import { filterConsoleCookies, matchConsoleTab } from "../lib/bridge-client.js";
-import { updateEnvFile, ReloginFlow } from "../lib/relogin.js";
-import { readConsoleCookie, fetchServiceQuotas } from "../lib/gateway.js";
+import { fetchServiceQuotas, isAuthExpiredError } from "../lib/gateway.js";
+import { normalizeConsoleSite, siteProfileFor } from "../lib/console-auth.js";
 import { HarnessBudget } from "../lib/budget.js";
 import {
   registerEquityMcp,
@@ -219,199 +218,34 @@ test("Shared #5 & Medium chat.js: function_call / stop-with-tools map to tool-ca
 });
 
 // ---------------------------------------------------------------------------
-// Q-H1 & Medium: bridge-client.js domain/expiry/injection filter & findConsoleTab
+// Q-H1 ~ Q-H5: console-auth site profile & gateway.js logical errors (cookie-free)
 // ---------------------------------------------------------------------------
 
-test("Q-H1 & Medium bridge-client: strict cookie filtering and exact console tab matching", () => {
-  const now = 1_800_000_000_000;
-  const future = Math.floor((now + 60_000) / 1000);
-  const past = Math.floor((now - 60_000) / 1000);
-  const cookie = filterConsoleCookies([
-    { name: "evil_session", value: "leak", domain: ".google.com", expires: future },
-    { name: "spoof", value: "x", domain: "qianwenai.com.evil.com", expires: future },
-    { name: "other_sub", value: "x", domain: "other.qianwenai.com", expires: future },
-    { name: "expired_tk", value: "old", domain: ".qianwenai.com", expires: past },
-    { name: "bad\r\nname", value: "x", domain: ".qianwenai.com", expires: future },
-    { name: "bad_val", value: "a; b\r\nX-Inject: 1", domain: ".qianwenai.com", expires: future },
-    { name: "login_qianwenai_ticket", value: "parent_tk", domain: ".qianwenai.com", expires: -1 },
-    { name: "login_qianwenai_ticket", value: "exact_tk", domain: "platform-home.qianwenai.com", expires: future },
-    { name: "cna", value: "abc", domain: "cs-data.qianwenai.com", expires: future },
-  ], now);
-  assert.equal(cookie, "login_qianwenai_ticket=exact_tk; cna=abc");
-
-  // Expired login ticket must return null.
-  assert.equal(
-    filterConsoleCookies([{ name: "login_qianwenai_ticket", value: "old", domain: ".qianwenai.com", expires: past }], now),
-    null,
-  );
-
-  // matchConsoleTab rejects spoofed prefix host and non-numeric IDs.
-  assert.equal(matchConsoleTab([
-    { id: 1, url: "https://platform-home.qianwenai.com.evil.example/analytics" },
-    { id: "not-a-num", url: "https://platform-home.qianwenai.com/analytics" },
-    { id: null, url: "https://platform-home.qianwenai.com/analytics" },
-  ]), null);
-  assert.equal(matchConsoleTab([
-    { id: 1, url: "https://platform-home.qianwenai.com.evil.example/home/analytics" },
-    { id: 42, url: "https://platform-home.qianwenai.com/home/analytics/token-plan/individual" },
-  ]), 42);
-  assert.equal(matchConsoleTab([
-    { id: 1, url: "https://platform.qianwenai.com.evil.example/home/analytics" },
-    { id: 43, url: "https://platform.qianwenai.com/home/analytics/token-plan/individual" },
-  ]), 43);
+test("Q-H1~Q-H4: siteProfileFor maps domestic & international endpoints cleanly without cookies", () => {
+  assert.equal(normalizeConsoleSite("cn"), "domestic");
+  assert.equal(normalizeConsoleSite("intl"), "international");
+  assert.equal(siteProfileFor("domestic").consoleGateway, "https://bailian-cs.console.aliyun.com");
+  assert.equal(siteProfileFor("intl").consoleGateway, "https://bailian-singapore-cs.alibabacloud.com");
+  assert.equal(siteProfileFor("intl").gatewayAction, "IntlBroadScopeAspnGateway");
 });
 
-// ---------------------------------------------------------------------------
-// Q-H2 & Q-H3: relogin.js stale cookie ignore in #tick + updateEnvFile safety
-// ---------------------------------------------------------------------------
-
-test("Q-H2: ReloginFlow #tick ignores stale initial cookie/ticket and keeps login tab open until fresh ticket arrives", async () => {
-  const { home, restore } = isolateHome("qtpf-qh2-");
-  try {
-    fs.mkdirSync(path.join(home, ".dsh"), { recursive: true });
-    fs.writeFileSync(path.join(home, ".dsh", ".env"), "TEST_CK=cna=1; login_qianwenai_ticket=stale_tk\n");
-    let currentHarvest = "cna=2; login_qianwenai_ticket=stale_tk"; // same stale ticket
-    let pendingTick = null;
-    let closed = 0;
-    const bridge = {
-      available: () => true,
-      open: async () => 55,
-      close: async () => { closed += 1; },
-      hasTab: async () => true,
-      findConsoleTab: async () => 55,
-      harvestCookie: async () => currentHarvest,
-      launch: async () => true,
-    };
-    const ctx = { timeout: (fn) => { pendingTick = fn; return () => { pendingTick = null; }; } };
-    const flow = new ReloginFlow({ ctx, cookieEnv: "TEST_CK", bridge, now: () => 1_800_000_000_000 });
-    const started = await flow.start({ auto: false });
-    assert.equal(started.ok, true);
-    assert.equal(started.tabId, 55);
-
-    // First poll returns same stale ticket -> must NOT close tab or finish!
-    const tick1 = pendingTick;
-    pendingTick = null;
-    tick1();
-    await new Promise((r) => setImmediate(r));
-    assert.equal(flow.state().state, "waiting", "stale ticket must not complete login");
-    assert.equal(closed, 0, "login tab must stay open while ticket is stale");
-    assert.ok(pendingTick, "must re-arm poll");
-
-    // User finishes login -> brand new ticket arrives -> persists & closes tab.
-    currentHarvest = "cna=2; login_qianwenai_ticket=fresh_tk";
-    const tick2 = pendingTick;
-    pendingTick = null;
-    tick2();
-    await new Promise((r) => setImmediate(r));
-    assert.equal(flow.state().state, "success");
-    assert.equal(closed, 1);
-    assert.match(fs.readFileSync(path.join(home, ".dsh", ".env"), "utf8"), /login_qianwenai_ticket=fresh_tk/);
-
-    // Also verify #readLocalCookie resolves via ctx.get("credentials") with credentialRef() when .env lacks it.
-    let resolvedRef = null;
-    let pendingTickCred = null;
-    const credCtx = {
-      timeout: (fn) => { pendingTickCred = fn; return () => { pendingTickCred = null; }; },
-      get: (name) => (name === "credentials" ? {
-        resolve: async (ref) => {
-          resolvedRef = ref;
-          return { value: "cna=1; login_qianwenai_ticket=cred_stale_tk" };
-        },
-      } : undefined),
-    };
-    let credHarvest = "cna=2; login_qianwenai_ticket=cred_stale_tk";
-    const flowCred = new ReloginFlow({
-      ctx: credCtx,
-      cookieEnv: "TEST_CK_CRED_ONLY",
-      bridge: { ...bridge, harvestCookie: async () => credHarvest, close: async () => {} },
-      now: () => 1_800_000_000_000,
-    });
-    const startedCred = await flowCred.start({ auto: false });
-    assert.equal(startedCred.ok, true);
-    assert.equal(resolvedRef, "TEST_CK_CRED_ONLY", "must resolve via ctx.get('credentials').resolve(credentialRef(...))");
-    const tCred = pendingTickCred;
-    pendingTickCred = null;
-    tCred();
-    await new Promise((r) => setImmediate(r));
-    assert.equal(flowCred.state().state, "waiting", "stale ticket from credential service must not complete login");
-    flowCred.dispose();
-  } finally {
-    restore();
-  }
-});
-
-test("Q-H3: updateEnvFile rethrows non-ENOENT read errors, validates envName, and deduplicates lines", () => {
-  const { home, restore } = isolateHome("qtpf-qh3-");
-  try {
-    const dshDir = path.join(home, ".dsh");
-    const envFile = path.join(dshDir, ".env");
-    fs.mkdirSync(dshDir, { recursive: true });
-
-    // Invalid envName rejected.
-    assert.throws(() => updateEnvFile("BAD.*NAME", "v"), /非法/);
-
-    // Duplicate lines all collapsed into one.
-    fs.writeFileSync(envFile, "KEEP=1\nMY_KEY=old1\nOTHER=2\nexport MY_KEY=old2\n");
-    updateEnvFile("MY_KEY", "new_val");
-    const content = fs.readFileSync(envFile, "utf8");
-    assert.equal(content.match(/MY_KEY=/g)?.length, 1);
-    assert.match(content, /^KEEP=1$/m);
-    assert.match(content, /^OTHER=2$/m);
-    assert.match(content, /^MY_KEY=new_val$/m);
-
-    // Non-ENOENT error (making .env a directory -> EISDIR) must throw, never wipe!
-    fs.unlinkSync(envFile);
-    fs.mkdirSync(envFile);
-    assert.throws(() => updateEnvFile("MY_KEY", "v"), (err) => err?.code === "EISDIR");
-    assert.equal(fs.statSync(envFile).isDirectory(), true);
-  } finally {
-    restore();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Q-H4 & Q-H5: gateway.js matching quote strip & callOpenApi logical errors
-// ---------------------------------------------------------------------------
-
-test("Q-H4: readConsoleCookie strips only matching outer quote pairs", () => {
-  const { home, restore } = isolateHome("qtpf-qh4-");
-  const prev = process.env.TEST_Q_COOKIE;
-  delete process.env.TEST_Q_COOKIE;
-  try {
-    const dshDir = path.join(home, ".dsh");
-    fs.mkdirSync(dshDir, { recursive: true });
-    // Unquoted RFC 6265 cookie ending in a quote must NOT lose its trailing quote.
-    fs.writeFileSync(path.join(dshDir, ".env"), 'TEST_Q_COOKIE=a=1; b="quoted"\n');
-    assert.equal(readConsoleCookie("TEST_Q_COOKIE"), 'a=1; b="quoted"');
-    // Matching outer quotes ARE stripped.
-    fs.writeFileSync(path.join(dshDir, ".env"), 'TEST_Q_COOKIE="a=1; b=2"\n');
-    assert.equal(readConsoleCookie("TEST_Q_COOKIE"), "a=1; b=2");
-    fs.writeFileSync(path.join(dshDir, ".env"), "TEST_Q_COOKIE='a=1; b=2'\n");
-    assert.equal(readConsoleCookie("TEST_Q_COOKIE"), "a=1; b=2");
-  } finally {
-    if (prev !== undefined) process.env.TEST_Q_COOKIE = prev;
-    restore();
-  }
-});
-
-test("Q-H5: fetchServiceQuotas throws on HTTP 200 logical errors and non-array templates", async () => {
-  const mkFetch = (openApiBody) => async (url) => {
-    if (String(url).includes("user/info.json")) {
-      return Response.json({ data: { secToken: "tok" } });
-    }
-    return Response.json(openApiBody);
-  };
+test("Q-H5: fetchServiceQuotas throws on HTTP 200 logical errors, NotLogined, and non-array templates", async () => {
+  const mkFetch = (openApiBody) => async () => Response.json(openApiBody);
   await assert.rejects(
-    fetchServiceQuotas({ cookie: "c=1", fetchImpl: mkFetch({ success: false, message: "NotLogin", data: {} }) }),
+    fetchServiceQuotas({ token: "tok-1", fetchImpl: mkFetch({ success: false, message: "NotLogin", data: {} }) }),
     /返回失败|NotLogin/,
   );
   await assert.rejects(
-    fetchServiceQuotas({ cookie: "c=1", fetchImpl: mkFetch({ code: "200", data: { Success: false, Code: "AuthFailed", Message: "expired" } }) }),
+    fetchServiceQuotas({ token: "tok-1", fetchImpl: mkFetch({ code: "200", data: { Success: false, Code: "AuthFailed", Message: "expired" } }) }),
     /AuthFailed|expired/,
   );
   await assert.rejects(
-    fetchServiceQuotas({ cookie: "c=1", fetchImpl: mkFetch({ code: "200", data: { Data: { notAnArray: true } } }) }),
+    fetchServiceQuotas({ token: "tok-1", fetchImpl: mkFetch({ code: "200", data: { Data: { notAnArray: true } } }) }),
     /非数组/,
+  );
+  await assert.rejects(
+    fetchServiceQuotas({ token: "tok-1", fetchImpl: mkFetch({ data: { errorCode: "BailianGateway.Login.NotLogined" } }) }),
+    (err) => isAuthExpiredError(err),
   );
 });
 
@@ -1073,14 +907,9 @@ test("DSH 0.3.0-rc.2 适配与深度审计回归：timer 释放、PTC schema、o
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // 6) bridge-client: platform.qianwenai.com host-only Cookie 不得遮蔽网关 Cookie
-  const now = Date.now();
-  const filtered = filterConsoleCookies([
-    { name: "csrf", value: "platform-only", domain: "platform.qianwenai.com", expires: (now + 60_000) / 1000 },
-    { name: "csrf", value: "parent-token", domain: ".qianwenai.com", expires: (now + 60_000) / 1000 },
-    { name: "login_qianwenai_ticket", value: "tk", domain: ".qianwenai.com", expires: (now + 60_000) / 1000 },
-  ], now);
-  assert.ok(filtered && filtered.includes("csrf=parent-token") && !filtered.includes("platform-only"));
+  // 6) 免 Cookie CLI 网关站点配置校验
+  assert.equal(siteProfileFor("domestic").region, "cn-beijing");
+  assert.equal(siteProfileFor("international").region, "ap-southeast-1");
 
   // 7) 压缩响应（Content-Encoding: gzip）解压后长度大于 Content-Length 不得误判截断
   const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "qwen-dl-gzip-"));
@@ -1413,8 +1242,7 @@ test("v0.7.10 深度审计回归：Chat 多模态与 offloaded、headless 激活
   // 6) fetchServiceQuotas 独立校验内层 data.Code（即使外层 code === 200）
   await assert.rejects(
     () => fetchServiceQuotas({
-      cookie: "c=1",
-      secToken: "tok",
+      token: "cli-tok-1",
       fetchImpl: async () => new Response(JSON.stringify({ code: 200, data: { Code: "Throttling", Message: "too fast" } }), { status: 200 }),
     }),
     /Throttling/,

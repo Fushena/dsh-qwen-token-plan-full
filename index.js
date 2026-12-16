@@ -1,14 +1,13 @@
 import z from "@deepseek-ai/schemastery";
 import { RetryPolicySchema } from "@deepseek-ai/dsh-llm";
-import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { DynamicCatalog, DEFAULT_DOC_SOURCES, defaultCatalogCachePath } from "./lib/catalog.js";
 import { CatalogFeed } from "./lib/catalog-feed.js";
 import { QwenTokenPlanAdapter } from "./lib/adapter.js";
 import { registerMediaTools } from "./lib/media-tools.js";
 import { normalizeHarnessMode } from "./lib/harness.js";
 import { HarnessBudget } from "./lib/budget.js";
-import { fetchSecToken, fetchTierInfo, fetchEquityInfo, fetchServiceQuotas, readConsoleCookie } from "./lib/gateway.js";
-import { ReloginFlow } from "./lib/relogin.js";
+import { fetchTierInfo, fetchEquityInfo, fetchServiceQuotas, isAuthExpiredError } from "./lib/gateway.js";
+import { QwenConsoleAuth } from "./lib/console-auth.js";
 import { createProxyFetch, redactProxyUrl } from "./lib/proxy.js";
 import { trustedRouteRequest } from "./lib/route-guard.js";
 import { handleCredentialRoute } from "./lib/credential-route.js";
@@ -60,11 +59,11 @@ export const Config = z.object({
   defaultImageModel: z.string(),
   defaultVideoModel: z.string(),
   catalogRefreshMinutes: z.number().min(1).default(30),
-  // 套餐余量刷新周期：6 小时 → 1 小时（用户要求 2026-11-04）。
+  // 套餐余量刷新周期：1 小时。
   tierRefreshHours: z.number().min(0.5).default(1),
-  consoleCookieEnv: z.string().role("credential-ref").default("BAILIAN_CONSOLE_COOKIE"),
-  // Cookie 失效时自动开 Chrome 登录页并在登录成功后收割新 Cookie 写回；false 关闭。
-  autoRelogin: z.boolean().default(true),
+  // 可选：阿里云 AccessKey（用于无浏览器直连百炼 CLI 网关查额度；不配则走面板一键阿里云 OAuth 授权）。
+  accessKeyIdEnv: z.string().role("credential-ref").default("ALIBABA_CLOUD_ACCESS_KEY_ID"),
+  accessKeySecretEnv: z.string().role("credential-ref").default("ALIBABA_CLOUD_ACCESS_KEY_SECRET"),
   tier: z.string().default("auto"),
   harnessBudget: z.any(),
   // 出站代理：留空读 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY 环境变量；"none"/"off"/"direct" 强制直连。
@@ -244,76 +243,77 @@ export function apply(ctx, config = {}) {
   const FOREGROUND_REFRESH_WAIT_MS = 8_000;
 
   // 等级信息：立即取一次，之后按 tierRefreshHours（默认 1 小时）周期刷新；
-  // 控制台 Cookie 缺失或网关失败时用 config.tier/内置表兜底（standard），预算机制不失效。
-  // Cookie 类失败自动触发登录会话（autoRelogin 开启且有 Chrome 桥时）：开登录页轮询收割，
-  // 登录成功 → 新 Cookie 写回 ~/.dsh/.env + 凭据服务 → 立即重取等级/权益（见下方 relogin）。
-  const cookieEnv = String(config.consoleCookieEnv || "BAILIAN_CONSOLE_COOKIE").trim() || "BAILIAN_CONSOLE_COOKIE";
-  const resolveCookie = async () => {
+  // 鉴权完全脱离 dsh-chrome-bridge 与浏览器 Cookie：支持阿里云官方 OAuth 2.0 PKCE（自动续期）
+  // 或静态 AK/SK（ALIBABA_CLOUD_ACCESS_KEY_ID / ALIBABA_CLOUD_ACCESS_KEY_SECRET）直连百炼 CLI 网关。
+  const accessKeyIdEnv = String(config.accessKeyIdEnv || "ALIBABA_CLOUD_ACCESS_KEY_ID").trim() || "ALIBABA_CLOUD_ACCESS_KEY_ID";
+  const accessKeySecretEnv = String(config.accessKeySecretEnv || "ALIBABA_CLOUD_ACCESS_KEY_SECRET").trim() || "ALIBABA_CLOUD_ACCESS_KEY_SECRET";
+  const consoleSiteOf = () => (siteState?.site === "intl" ? "international" : "domestic");
+
+  const consoleAuth = new QwenConsoleAuth({
+    ctx,
+    fetchImpl: proxyFetch,
+    logger: ctx.logger,
+    accessKeyIdEnv,
+    accessKeySecretEnv,
+    getSite: consoleSiteOf,
+    onSuccess: async () => {
+      if (stopped) return;
+      await Promise.allSettled([refreshTier(), refreshEquities()]);
+    },
+  });
+
+  /** 包装百炼 CLI 网关调用：遇到令牌失效（NotLogined / 401）自动刷新一次 cliAccessToken 重试。 */
+  const withCliSession = async (fn, signal) => {
+    const session = await consoleAuth.resolveCliSession({ signal });
+    if (!session) return { missing: true };
     try {
-      const cred = ctx.get?.("credentials") ?? ctx.credentials;
-      if (cred && typeof cred.resolve === "function" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(cookieEnv)) {
-        const storedCookie = await cred.resolve(credentialRef(cookieEnv));
-        if (typeof storedCookie?.value === "string" && storedCookie.value.trim() !== "") {
-          return storedCookie.value.trim();
-        }
-      }
-    } catch { /* 回退 .env / process.env */ }
-    return readConsoleCookie(cookieEnv);
-  };
-  let tierRefreshing = null;
-  let tierRetryTimer = null;
-  // 并发取 secToken 复用同一在途请求，并对成功结果做 45s 短 TTL 缓存（按 cookie 分键）：
-  // 面板连续触发或 tier/权益/重登回调短间隔打 user/info.json 时避免重复握手；失败绝不缓存，保留重试语义。
-  const SEC_TOKEN_TTL_MS = 45_000;
-  let cachedSecToken = null;
-  let inflightSecToken = null;
-  const resolveSecToken = (cookie) => {
-    if (cachedSecToken && cachedSecToken.cookie === cookie && (Date.now() - cachedSecToken.fetchedAt) < SEC_TOKEN_TTL_MS) {
-      return Promise.resolve(cachedSecToken.token);
+      return { missing: false, value: await fn(session) };
+    } catch (error) {
+      if (stopped || !isAuthExpiredError(error)) throw error;
+      const refreshed = await consoleAuth.resolveCliSession({ forceRefresh: true, signal });
+      if (!refreshed) throw error;
+      return { missing: false, value: await fn(refreshed) };
     }
-    if (inflightSecToken && inflightSecToken.cookie === cookie) return inflightSecToken.promise;
-    const entry = {
-      cookie,
-      promise: fetchSecToken(cookie, proxyFetch, refreshSignal()).then((token) => {
-        cachedSecToken = { cookie, token, fetchedAt: Date.now() };
-        return token;
-      }).finally(() => {
-        if (inflightSecToken === entry) inflightSecToken = null;
-      }),
-    };
-    inflightSecToken = entry;
-    return entry.promise;
   };
 
+  let tierRefreshing = null;
+  let tierRetryTimer = null;
   // 「60 秒后自动重试一次」必须名副其实：重试再失败不再排下一次，
-  // 否则断网时每分钟 fetch+setTierFallback→budget#save 无限写盘（2026-11-13 修复）。
+  // 否则断网时每分钟 fetch+setTierFallback→budget#save 无限写盘。
   let tierRetried = false;
   const refreshTier = () => {
     if (tierRefreshing) return tierRefreshing;
     tierRefreshing = (async () => {
       try {
-        const cookie = await resolveCookie();
-        if (!cookie) {
-          budget.setTierFallback(`未配置 ${cookieEnv}（~/.dsh/.env）`);
-          relogin.maybeAuto(`未配置 ${cookieEnv}`).catch(() => {});
+        const signal = refreshSignal();
+        const res = await withCliSession(
+          (session) => fetchTierInfo({
+            token: session.token,
+            site: session.site,
+            region: session.region,
+            gatewayOrigin: session.gatewayOrigin,
+            fetchImpl: proxyFetch,
+            signal,
+          }),
+          signal,
+        );
+        if (stopped) return;
+        if (res.missing) {
+          budget.setTierFallback("尚未授权额度查询（点面板「授权登录」或配置阿里云 AccessKey）");
           return;
         }
-        const secToken = await resolveSecToken(cookie);
-        const info = await fetchTierInfo({ cookie, secToken, fetchImpl: proxyFetch, signal: refreshSignal() });
-        if (!stopped) {
-          budget.setTier(info);
-          // 取数成功 = Cookie 仍有效：清零自动登录的连续失败计数。
-          relogin.noteSuccess();
-        }
+        const info = res.value;
+        const fallbackSpec = typeof config.tier === "string" && config.tier && config.tier !== "auto"
+          ? config.tier.trim().toLowerCase()
+          : "standard";
+        budget.setTier({
+          ...info,
+          specCode: info.specCode || fallbackSpec,
+        });
       } catch (error) {
         if (stopped) return;
         const reason = error instanceof Error ? error.message : String(error);
         budget.setTierFallback(reason);
-        // Cookie 过期/失效签名 → 自动开登录会话（冷却期内不重复弹页）。
-        relogin.maybeAuto(reason).catch(() => {});
-        // 启动/热重载瞬间宿主网络偶发未就绪（实测一次 "fetch failed"，重试即恢复）：
-        // 60 秒后自动重试一次，避免带着兜底等级等满整个刷新周期。只重试一次：
-        // 再失败交给周期刷新（tierRefreshHours）兜底，不无限排 60s。
         if (!tierRetried) {
           tierRetried = true;
           const retry = () => { tierRetryTimer = null; if (!stopped) refreshTier().catch(() => {}); };
@@ -326,19 +326,7 @@ export function apply(ctx, config = {}) {
     return tierRefreshing;
   };
 
-  // 登录会话编排：成功后立即重取等级与权益（面板恢复真实数据的钩子）。
-  const relogin = new ReloginFlow({
-    ctx,
-    cookieEnv,
-    logger: ctx.logger,
-    autoEnabled: config.autoRelogin !== false,
-    onSuccess: async () => {
-      if (stopped) return;
-      await Promise.allSettled([refreshTier(), refreshEquities()]);
-    },
-  });
-
-  // 权益明细（每项权益 剩余/周期配额，控制台 queryTokenPlanEquityInfo 同源）：
+  // 权益明细（每项权益 剩余/周期配额，与官方 bl token-plan harness-quota 同源）：
   // 每 10 分钟刷新一次 + 面板点「刷新」强制回源；失败保留旧数据（面板回退静态配额）。
   const EQUITY_REFRESH_MS = 10 * 60_000;
   let equityRefreshing = null;
@@ -346,23 +334,34 @@ export function apply(ctx, config = {}) {
     if (equityRefreshing) return equityRefreshing;
     equityRefreshing = (async () => {
       try {
-        const cookie = await resolveCookie();
-        if (!cookie) return;
         const signal = refreshSignal();
-        const sharedToken = await resolveSecToken(cookie);
-        // 两层独立取数、独立落盘：任一层失败不该让另一层的快照作废
-        // （它们来自不同接口，第一层还多一跳 DescribeFqInstance，更容易失败）。
+        const session = await consoleAuth.resolveCliSession({ signal });
+        if (!session || stopped) return;
+        const fetchWithRetry = async (runner) => {
+          try {
+            return await runner(session);
+          } catch (error) {
+            if (stopped || !isAuthExpiredError(error)) throw error;
+            const refreshed = await consoleAuth.resolveCliSession({ forceRefresh: true, signal });
+            if (!refreshed) throw error;
+            return await runner(refreshed);
+          }
+        };
         const [equityResult, serviceResult] = await Promise.allSettled([
-          fetchEquityInfo({ cookie, secToken: sharedToken, fetchImpl: proxyFetch, signal }),
+          fetchWithRetry((s) => fetchEquityInfo({
+            token: s.token, site: s.site, region: s.region, gatewayOrigin: s.gatewayOrigin,
+            fetchImpl: proxyFetch, signal,
+          })),
           config.serviceQuotas === false
             ? Promise.resolve(null)
-            : fetchServiceQuotas({ cookie, secToken: sharedToken, fetchImpl: proxyFetch, signal }),
+            : fetchWithRetry((s) => fetchServiceQuotas({
+              token: s.token, site: s.site, region: s.region, gatewayOrigin: s.gatewayOrigin,
+              fetchImpl: proxyFetch, signal,
+            })),
         ]);
         if (stopped) return;
         let quotaUpdated = false;
         if (equityResult.status === "fulfilled") {
-          // 成功但返回空列表（等级不含权益/接口结构变更）也要落盘：否则旧快照会一直
-          // 被当成新鲜数据，把已经变化的额度继续按旧值判定。
           budget.setEquities(equityResult.value);
           quotaUpdated = true;
         }
@@ -371,7 +370,6 @@ export function apply(ctx, config = {}) {
           quotaUpdated = true;
         }
         if (quotaUpdated) {
-          // 两层余额都落定后再重算挂/摘，避免先按旧第一层状态误摘/误留服务。
           mcp.refresh();
         }
       } catch { /* 保留旧数据；下轮周期或面板刷新再试 */ }
@@ -472,11 +470,12 @@ export function apply(ctx, config = {}) {
   };
   const tierTick = () => { if (!stopped) refreshTier().catch(() => {}); };
 
-  const statusPayload = () => {
+  const statusPayload = async () => {
     const snapshot = catalog.snapshot();
     const mcpStatus = mcp.status();
     // 只取一次：status() 内部会 rollover + 逐项算余额，重复调用既浪费又可能拿到不同瞬时值。
     const budgetStatus = budget.status();
+    const auth = await consoleAuth.authState();
     return {
       ...budgetStatus,
       serviceQuotasEnabled: config.serviceQuotas !== false,
@@ -486,23 +485,16 @@ export function apply(ctx, config = {}) {
       equityChannels: Object.fromEntries(
         (budget.equitiesState() ?? []).map((state) => [state.key, equityChannel(state.key, mcpStatus)]),
       ),
-      // 逐项扣减层（budget.status().chargeLayers）与通道正交，必须一起看：
-      //   通道 = 这笔调用走 MCP 还是模型 API；层 = 走 MCP 时先扣哪一层免费额度。
-      // 官方顺序是「服务自带免费额度 → Token Plan 权益 → 88 折后付费」，
-      // 所以「通道=equity 且 层=service」时第二层纹丝不动是正常的，不是没生效。
-      // 这里把两者合成一个面板直接可用的结论，避免前端自己拼逻辑拼错。
       chargeSources: Object.fromEntries(
         Object.entries(budgetStatus.chargeLayers ?? {}).map(([key, layer]) => {
-          // 第二层没有这一项的权益实例（视频）：它不存在「走模型 API 扣 Credits」这条路，
-          // 一律按免费额度层判定，否则会把「还有 10 秒免费试用」标成在花 Credits。
           const hasPlanInstance = (budgetStatus.equityCounts ?? []).some((row) => row.key === key);
           if (!hasPlanInstance) return [key, layer];
-          // 模型 API 通道不参与 Harness 计量：无论哪一层有余额，花的都是 Credits。
           return [key, equityChannel(key, mcpStatus) === "credits" ? "credits" : layer];
         }),
       ),
-      // 登录会话状态：waiting = 已开登录页等待收割；failed = 上次会话失败（面板给指引）。
-      relogin: relogin.state(),
+      // 无 Cookie 授权状态（auth 为新契约，relogin 保留兼容前端读取 login 状态）。
+      auth,
+      relogin: auth.login,
       provider: {
         id: providerId,
         displayName,
@@ -685,6 +677,19 @@ export function apply(ctx, config = {}) {
   // 站点门控已内置到 QwenTokenPlanAdapter 的 prepareCall() 与 stream()（通过 awaitSite），
   // 保证 DSH 0.3 的 prepareCall 路径与 0.2 的 stream 路径均在首轮请求前完成站点判定。
 
+  // 监听 AK/SK 凭据热更新，立即清缓存并刷新额度面板。
+  ctx.effect(() => {
+    if (typeof ctx.on !== "function") return () => {};
+    const watchedAkRefs = new Set([accessKeyIdEnv, accessKeySecretEnv]);
+    const onAkUpdate = (ref) => {
+      if (stopped || !watchedAkRefs.has(String(ref ?? ""))) return;
+      consoleAuth.invalidateTokenCache();
+      Promise.allSettled([refreshTier(), refreshEquities()]).catch(() => {});
+    };
+    const off = ctx.on("credentials/reference-updated", onAkUpdate);
+    return () => { try { if (typeof off === "function") off(); else ctx.off?.("credentials/reference-updated", onAkUpdate); } catch { /* best effort */ } };
+  }, "qwen-token-plan-full: aksk credential watcher");
+
   if (config.mediaTools !== false) {
     const imageModels = Array.isArray(config.imageModels) && config.imageModels.length
       ? config.imageModels.map(String) : DEFAULT_IMAGE_MODELS;
@@ -744,38 +749,35 @@ export function apply(ctx, config = {}) {
               sub = parsedUrl.pathname.slice(ROUTE_PREFIX.length).replace(/^\/+/, "");
             } catch { /* keep "" */ }
             if (req.method === "GET" && (sub === "" || sub === "status")) {
-              return json(res, 200, statusPayload());
+              return json(res, 200, await statusPayload());
             }
             if (req.method === "POST" && sub === "refresh") {
-              // 必须先等站点判定：判定窗口（≤15s）内点面板刷新会拿旧端点打 /models，
-              // 国际站 key 在国内站 401 → 面板显示 lastError。
               if (autoEndpoint) await resolveSite({ force: true });
-              // 未探完（incomplete）的模型本来就没写进探测缓存，刷新时会自动重探，无需清空
-              // 其他已健康探完模型的缓存（避免白花 Credits）；仅 ?reprobe=1 时全量清缓存重探。
               const incomplete = String(catalog.lastError ?? "").includes("probe-incomplete");
               const forceReprobe = parsedUrl?.searchParams?.get("reprobe") === "1";
-              // feed.run() 必须在 refreshCatalog() 落定之后执行，避免读到刷新前的旧目录。
               const catalogTask = refreshCatalog({ reprobe: forceReprobe, refreshDocs: incomplete, foreground: true });
               const catalogThenFeed = feed ? catalogTask.catch(() => {}).then(() => feed.run()) : catalogTask;
-              // refreshTier 与 refreshEquities 通过 resolveSecToken 自动复用同一次 user/info.json 握手。
               await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
-              return json(res, 200, statusPayload());
+              return json(res, 200, await statusPayload());
             }
-            // 补货触发端点：定时端经回环 POST 到这里，edit 跑在 HTTP 的干净异步上下文，
-            // 避开 HMR 事务的 AsyncLocalStorage 继承（见 catalogTick 注释）。
             if (req.method === "POST" && sub === "feed") {
               if (!feed) return json(res, 404, { error: "feed disabled" });
               const r = await feed.run();
-              return json(res, 200, { ...statusPayload(), feedResult: r });
+              return json(res, 200, { ...(await statusPayload()), feedResult: r });
             }
-            // 面板「一键登录」：开 Chrome 登录页并进入收割轮询；结果由后续 status 轮询带回。
+            // 面板「授权登录」：启动阿里云官方 OAuth 2.0 PKCE 授权（不依赖 Chrome 扩展，不读 Cookie）。
             if (req.method === "POST" && sub === "login") {
-              const r = await relogin.start({ auto: false });
-              return json(res, r.ok ? 200 : 502, { ...statusPayload(), login: r });
+              const r = await consoleAuth.start({ openBrowser: true });
+              return json(res, r.ok ? 200 : 502, { ...(await statusPayload()), login: r });
             }
             if (req.method === "POST" && sub === "login/cancel") {
-              relogin.cancel("用户取消了登录");
-              return json(res, 200, statusPayload());
+              consoleAuth.cancel("用户取消了授权");
+              return json(res, 200, await statusPayload());
+            }
+            if (req.method === "POST" && sub === "logout") {
+              consoleAuth.logout();
+              budget.setTierFallback("已退出阿里云 OAuth 授权");
+              return json(res, 200, await statusPayload());
             }
             if (sub === "credentials") {
               return await handleCredentialRoute({
@@ -788,6 +790,8 @@ export function apply(ctx, config = {}) {
                 entries: [
                   { id: "primary", ref: apiKeyEnv, required: true, kind: "token-plan" },
                   { id: "bailian-mcp", ref: bailianApiKeyEnv, required: false, kind: "bailian-mcp" },
+                  { id: "aliyun-ak", ref: accessKeyIdEnv, required: false, kind: "aliyun-ak" },
+                  { id: "aliyun-sk", ref: accessKeySecretEnv, required: false, kind: "aliyun-sk" },
                 ],
                 onChanged(ref) {
                   if (stopped) return;
@@ -799,6 +803,10 @@ export function apply(ctx, config = {}) {
                   }
                   if (ref === bailianApiKeyEnv) {
                     mcp.rearm?.();
+                  }
+                  if (ref === accessKeyIdEnv || ref === accessKeySecretEnv) {
+                    consoleAuth.invalidateTokenCache();
+                    Promise.allSettled([refreshTier(), refreshEquities()]).catch(() => {});
                   }
                 },
               });
@@ -833,7 +841,7 @@ export function apply(ctx, config = {}) {
       stopped = true;
       try { siteAbort?.abort(); } catch { /* best effort */ }
       lifetime.abort();
-      relogin.dispose();
+      consoleAuth.dispose();
       Promise.resolve(proxyFetch.close?.()).catch(() => {});
       clearTimer(catalogTimer);
       clearTimer(tierTimer);
@@ -861,7 +869,7 @@ export function apply(ctx, config = {}) {
     `权益 MCP ${mcpBootText}；额度显示 ${config.serviceQuotas === false ? "仅 Token Plan 权益" : "服务自带额度 + Token Plan 权益（两层）"}；` +
     `媒体工具 ${config.mediaTools === false ? "关闭" : "开启"}；调用观察 ${[...watched].join("/")}；` +
     `目录补货 ${feed ? `开启 → ${String(config.feedProvider || "qwentokenplan")}${config.feedReasoning === false ? "（不含档位）" : ""}` : "关闭"}；目录每 ${refreshMinutes} 分钟刷新；` +
-    `套餐每 ${tierRefreshHours} 小时刷新；Cookie 失效${config.autoRelogin === false ? "不会" : "将"}自动开登录页收割）`,
+    `套餐每 ${tierRefreshHours} 小时刷新；额度鉴权支持阿里云 OAuth 2.0 自动续期或 AK/SK 免 Cookie 直连）`,
   );
 }
 
