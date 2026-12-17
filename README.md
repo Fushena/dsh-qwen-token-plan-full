@@ -46,7 +46,7 @@ A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitleme
 dsh-qwen-token-plan-full
 ```
 
-DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.15`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.15`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
+DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.16`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.16`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
 
 **B. 命令行**
 
@@ -262,6 +262,9 @@ Node 的 `fetch` 默认**不读系统代理设置**，所以即使系统代理�
    这样别的设备/客户端/网页版用掉的额度也会被算进来，同时不遗漏刷新间隔内的新调用。
    控制台数据不可用时（授权失效、从未拉取成功、超过新鲜度阈值，默认 15 分钟，
    `harnessBudget.equityFreshMinutes` 可调）退回本地估算：`剩余 = 官方周期配额 − 本周期调用次数`。
+   已经耗尽的权益会保持暂停，即使快照过期或部分接口漏项，也要等官方余额恢复或进入下个周期。
+   面板分别显示套餐、权益和服务额度的官方同步时间，以及本地读取时间。部分更新失败时会提示具体项目。
+   退出授权时会同步清理主文件及备份中的远端额度，旧实例后续记账不会恢复旧快照。
    本地计数在每次 **MCP 权益调用**派发时加一（v0.5.0 起，见「Harness 权益 MCP 通道」）；
    `qwen_generate_image` 走 MCP 时按落盘张数计入图像生成额度，走模型 API 时**不记权益**
    （那条路花的是 Credits，记了会把没花掉的权益显示成已用）。服务端内置工具调用同样不记权益。
@@ -436,7 +439,7 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 
 ### 本地验证
 
-在插件目录执行 `npm test`（21 个测试文件共 255 项：compat + relogin + stream + tier-retry + route-guard + model-display + catalog-feed + observer + capability-probe + config-knobs + stream-resilience + probe-integrity + media-safety + budget-merge + mcp-equity + quota-layers + tts + audit-medium-low + deep-audit-fixes + dsh-optimization + plugin-credentials，含媒体下载 SSRF/重定向/0字节与错误页拒收、流内错误分类（Chat 与 Responses 两条路线）、HTTP 429 与额度措辞的优先级、探测完整性与流内限流防毒化、跨实例预算合并与第一层三元组原子合并、纯文本生图端点回归、MCP 权益通道挂/摘与超额派发拦截、**MCP 派发按真实单位记账（字符/张/秒）与 asr 秒数在 `tools/result` 补记**、两层额度与扣减层判定、**第一层免费额度不虚扣第二层权益（含跨层拆分与周期翻页）**、语音合成落盘与按字符记账、**Chat 工具调用分片归并（空串 id/空 name 不覆盖、并行不污染、tool 先于 user 排序）、SSE 心跳续命、内置工具让位需本次请求带 MCP 工具**）。runner 逐文件串行执行（Windows 上唯一全绿的组合，见 `test/run.mjs` 注释）。另有 `test/client-smoke.mjs` 单独跑（面板渲染桩，不在 runner 内；含来源标签与权益通道断言：缺 Key 时全标 Credits 且给出凭据名、连通项按扣减层标注、无 mcpManager 时说明原因；以及 v0.6.0 的两层断言：两小节并列且顺序与抵扣顺序一致、两层各自的真实数字、第一层耗尽转标套餐权益、第一层缺数据时不谎报、视频 10 秒试用按秒显示；v0.6.2 追加：第一层用尽行整行隐去、全部用尽时整节隐去、用尽与取数失败严格区分；v0.7.4 追加：关闭第一层或已拉取为空时不误报暂不可用；v0.7.5 追加：`McpBlock` `no-manager` 提示与 `serviceQuotasFresh` 过期判定断言）。
+在插件目录执行 `npm test`，按文件串行运行 23 个测试文件，包含 `test/client-smoke.mjs` 面板冒烟测试。也可以单独执行 `node test/client-smoke.mjs` 检查面板。回归测试覆盖流式消息完整性、凭据切换、跨实例记账、两层额度、媒体工具及模型目录。
 
 下载类用例把 DNS 钉在 mock 上（`pinPublicDns`）：本机 DNS 会把 `*.invalid` 泛解析到
 `198.18.x.x`（RFC 2544 基准段，属 SSRF 闸的内网地址），不钉死就会随网络环境随机失败。
@@ -451,6 +454,13 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.16（2026-12-17，流式回复完整性、额度保护与多实例记账）
+
+- 修复流式回复静默丢字，按字节检查 SSE 事件并明确报告损坏的数据。
+- 已耗尽的权益在快照过期或接口漏项时保持暂停，直到官方余额恢复或进入新周期。
+- 修复多个实例同时记账时旧额度重新出现的问题，清除授权时同步清理备份中的远端余额。
+- 面板区分官方同步与本地读取时间，并提示更新失败的项目。将前端冒烟测试加入默认测试流程。
 
 ## v0.7.15（2026-12-17，全量代码审查修复：SSRF/凭据校验、OAuth/国际站/MCP 按需加载加固与调色板 UI 统一）
 

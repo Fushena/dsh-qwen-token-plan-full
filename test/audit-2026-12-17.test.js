@@ -465,9 +465,11 @@ test("P1-6c: index consoleSiteOf detects manual intl endpoint and POST /logout p
   process.env.DSH_HOME = path.join(home, ".dsh");
   const prevFetch = globalThis.fetch;
   const seenUrls = [];
+  let failEquities = false;
   globalThis.fetch = async (url) => {
     const u = String(url);
     seenUrls.push(u);
+    if (failEquities && u.includes("queryTokenPlanEquityInfo")) return new Response("offline", { status: 503 });
     if (u.includes("/modelstudio/cli/generateAccessToken")) {
       return new Response(JSON.stringify({ cliAccessToken: "cli-intl" }), { status: 200 });
     }
@@ -528,6 +530,17 @@ test("P1-6c: index consoleSiteOf detects manual intl endpoint and POST /logout p
     const payload = JSON.parse(bodyText);
     assert.equal(payload.auth.mode, "aksk");
     assert.equal(payload.tier.source, "gateway", "POST /logout must not clobber active AK/SK tier");
+
+    failEquities = true;
+    await routeHandler(
+      { method: "POST", url: "/qwen-token-plan-full/refresh", headers: { host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" }, socket: { remoteAddress: "127.0.0.1" } },
+      { writeHead(s) { statusCode = s; }, end(b) { bodyText = b; } },
+    );
+    const partial = JSON.parse(bodyText);
+    assert.equal(statusCode, 200);
+    assert.ok(partial.refreshFailed.includes("equities"));
+    assert.ok(!partial.refreshFailed.includes("plan"));
+    assert.equal(partial.tier.source, "gateway");
   } finally {
     for (const c of cleanups.reverse()) { try { c?.(); } catch {} }
     globalThis.fetch = prevFetch;

@@ -599,14 +599,14 @@ test('budget saves atomically and restores from .bak instead of silently zeroing
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
-test('stale or missing console data falls back to the local estimate',async()=>{
+test('missing data uses local estimates, expired zero remains blocked until reset',async()=>{
   const file=`/tmp/qtpf-test-${Date.now()}-stale.json`;
   const budget=new HarnessBudget({config:{},filePath:file});
   budget.setTier({specCode:'standard',quota:{},usage:{per1MonthPercentage:0.5,per1MonthResetTime:Date.now()+86400000},subscription:{},fetchedAt:Date.now()});
   // 从未拉取官网数据
   assert.equal(budget.equityState('search_pro').source,'local');
   assert.equal(budget.status().equitiesFresh,false);
-  // 官网数据过期（超过默认 15 分钟）→ 退回本地
+  // 官网余额已耗尽，超过默认 15 分钟后仍应暂停
   budget.setEquities([{key:'search_pro',unit:'次',available:0,total:100}]);
   assert.equal(budget.equityState('search_pro').source,'official');
   const state=JSON.parse(readFileSync(file,'utf8'));
@@ -614,9 +614,10 @@ test('stale or missing console data falls back to the local estimate',async()=>{
   writeFileSync(file,JSON.stringify(state));
   const reloaded=new HarnessBudget({config:{},filePath:file});
   reloaded.setTier({specCode:'standard',quota:{},usage:{per1MonthPercentage:0.5,per1MonthResetTime:Date.now()+86400000},subscription:{},fetchedAt:Date.now()});
-  assert.equal(reloaded.equityState('search_pro').source,'local');
+  assert.equal(reloaded.equityState('search_pro').source,'official');
   assert.equal(reloaded.status().equitiesFresh,false);
-  assert.equal(reloaded.equityState('search_pro').remaining,100);
+  assert.equal(reloaded.equityState('search_pro').remaining,0);
+  assert.deepEqual(reloaded.filterTools(['web_search']).tools, []);
 });
 
 test('period rollover clears the official equities snapshot (new period falls back to local, not stale available=0)', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-qwen-token-plan-full",
-  "version": "0.7.15",
+  "version": "0.7.16",
   "description": "接入阿里云百炼千问 Token Plan 模型、联网搜索与代码解释器、百炼 MCP 权益通道、两层额度监控及生图/语音/视频工具。",
   "author": "Fushena",
   "keywords": [

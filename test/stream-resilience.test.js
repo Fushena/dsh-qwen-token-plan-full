@@ -455,3 +455,28 @@ test('Chat 流式 tool_calls 续传分片含空串或 null 工具名时不得覆
   assert.equal(end.block.name, 'read_file', '空串或 null 的 function.name 不得覆盖原工具名');
   assert.equal(end.block.arguments, '{"p":"a"}');
 });
+
+test("SSE 按字节限制、完整解码、拒绝残缺的 Chat 和 Responses 事件", async () => {
+  const collect = async (stream) => {
+    const out = [];
+    for await (const item of stream) out.push(item);
+    return out;
+  };
+  const event = 'data: {"text":"中文"}';
+  const bytes = new TextEncoder().encode(event + "\r\n\r\n");
+  const fragmented = new ReadableStream({ start(c) {
+    for (const byte of bytes) c.enqueue(Uint8Array.of(byte));
+    c.close();
+  } });
+  const parse = (body, cap) => collect(iterateSse(body, undefined, undefined, cap));
+  assert.deepEqual(await parse(fragmented, bytes.length - 4), [{ text: "中文" }]);
+  const malformed = (e) => e.code === "MALFORMED_RESPONSE";
+  await assert.rejects(parse(new Response(event).body, event.length), malformed);
+  assert.deepEqual(await parse(new Response(": keepalive\n\ndata: ping\n\n" + event + "\n\n" + event).body, bytes.length - 4),
+    [{ text: "中文" }, { text: "中文" }]);
+  await assert.rejects(parse(new Response('data: {"unfinished":').body), malformed);
+  await assert.rejects(parse(new Response(Uint8Array.of(0xff, 10, 10)).body), malformed);
+  await assert.rejects(collect(responsesToDshChunks(new Response('data: {"type":\n\n').body)), malformed);
+  const broken = 'data: {"choices":[{"delta":{"content":"请"}}]}\n\ndata: {"choices":[{"delta":{"content":"不要"}}]\n\ndata: {"choices":[{"delta":{"content":"关机"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  await assert.rejects(collect(chatToDshChunks(new Response(broken).body)), malformed);
+});

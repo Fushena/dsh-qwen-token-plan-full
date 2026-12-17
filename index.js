@@ -262,7 +262,7 @@ export function apply(ctx, config = {}) {
     getSite: consoleSiteOf,
     onSuccess: async () => {
       if (stopped) return;
-      await Promise.allSettled([refreshTier(), refreshEquities()]);
+      await handleQuotaAuthChanged({ resetSnapshots: true });
     },
   });
 
@@ -322,6 +322,7 @@ export function apply(ctx, config = {}) {
           specCode: info.specCode || fallbackSpec,
         });
         tierRetried = false;
+        return !info.partial;
       } catch (error) {
         if (stopped || startGen !== quotaRefreshGen) return;
         const reason = error instanceof Error ? error.message : String(error);
@@ -394,9 +395,8 @@ export function apply(ctx, config = {}) {
           budget.setServiceQuotas(serviceResult.value);
           quotaUpdated = true;
         }
-        if (quotaUpdated) {
-          mcp.refresh();
-        }
+        if (quotaUpdated) mcp.refresh();
+        return equityResult.status === "fulfilled" && serviceResult.status === "fulfilled";
       } catch { /* 保留旧数据；下轮周期或面板刷新再试 */ }
       finally {
         const needsRerun = !stopped && (quotaRefreshGen !== startGen || equityPendingRerun);
@@ -413,15 +413,15 @@ export function apply(ctx, config = {}) {
   };
 
   /** AK/SK 凭据变更或站点切换后统一触发额度重刷：清除失活态旧快照并防在途竞态。 */
-  const handleQuotaAuthChanged = async ({ clearIfNone = false } = {}) => {
+  const handleQuotaAuthChanged = async ({ resetSnapshots = false } = {}) => {
     if (stopped) return;
-    quotaRefreshGen += 1;
+    const gen = ++quotaRefreshGen;
     consoleAuth.invalidateTokenCache();
-    if (clearIfNone) {
+    if (resetSnapshots) {
+      await budget.clearRemoteSnapshots();
       const authNow = await consoleAuth.authState();
-      if (stopped) return;
+      if (stopped || gen !== quotaRefreshGen) return;
       if (authNow.mode === "none") {
-        budget.clearRemoteSnapshots();
         budget.setTierFallback("尚未授权额度查询（点面板「授权登录」或配置阿里云 AccessKey）");
         mcp.refresh();
         return;
@@ -736,7 +736,7 @@ export function apply(ctx, config = {}) {
     const watchedAkRefs = new Set([accessKeyIdEnv, accessKeySecretEnv]);
     const onAkUpdate = (ref) => {
       if (stopped || !watchedAkRefs.has(String(ref ?? ""))) return;
-      handleQuotaAuthChanged({ clearIfNone: true }).catch(() => {});
+      handleQuotaAuthChanged({ resetSnapshots: true }).catch(() => {});
     };
     const off = ctx.on("credentials/reference-updated", onAkUpdate);
     return () => { try { if (typeof off === "function") off(); else ctx.off?.("credentials/reference-updated", onAkUpdate); } catch { /* best effort */ } };
@@ -809,8 +809,15 @@ export function apply(ctx, config = {}) {
               const forceReprobe = parsedUrl?.searchParams?.get("reprobe") === "1";
               const catalogTask = refreshCatalog({ reprobe: forceReprobe, refreshDocs: incomplete, foreground: true });
               const catalogThenFeed = feed ? catalogTask.catch(() => {}).then(() => feed.run()) : catalogTask;
-              await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
-              return json(res, 200, await statusPayload());
+              const [tier, models, equities] = await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
+              const status = await statusPayload();
+              const refreshFailed = [];
+              if (tier.value !== true) refreshFailed.push("plan");
+              if (equities.value !== true) refreshFailed.push("equities");
+              if (models.status === "rejected" || (!status.provider.probing && status.provider.catalogError)) {
+                refreshFailed.push("models");
+              }
+              return json(res, 200, { ...status, refreshFailed });
             }
             if (req.method === "POST" && sub === "feed") {
               if (!feed) return json(res, 404, { error: "feed disabled" });
@@ -827,11 +834,14 @@ export function apply(ctx, config = {}) {
               return json(res, 200, await statusPayload());
             }
             if (req.method === "POST" && sub === "logout") {
-              quotaRefreshGen += 1;
+              const gen = ++quotaRefreshGen;
               consoleAuth.logout();
               const authNow = await consoleAuth.authState();
+              if (gen !== quotaRefreshGen) return json(res, 200, await statusPayload());
               if (authNow.mode === "none") {
-                budget.clearRemoteSnapshots();
+                const cleared = await budget.clearRemoteSnapshots();
+                if (!cleared) return json(res, 500, { error: "已退出授权，但未能清除本地额度缓存" });
+                if (gen !== quotaRefreshGen) return json(res, 200, await statusPayload());
                 budget.setTierFallback("已退出阿里云 OAuth 授权");
                 mcp.refresh();
               } else {
@@ -865,7 +875,7 @@ export function apply(ctx, config = {}) {
                     mcp.rearm?.();
                   }
                   if (ref === accessKeyIdEnv || ref === accessKeySecretEnv) {
-                    handleQuotaAuthChanged({ clearIfNone: true }).catch(() => {});
+                    handleQuotaAuthChanged({ resetSnapshots: true }).catch(() => {});
                   }
                 },
               });

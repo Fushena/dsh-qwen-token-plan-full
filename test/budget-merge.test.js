@@ -436,3 +436,85 @@ test("A8 第一层 serviceQuotas 三元组在跨周期合并时必须原子一�
   assert.equal(d2.serviceQuotasFetchedAt, now - 1000);
   assert.equal(d2.serviceQuotaUsedAtFetch.image_generation, 30);
 });
+
+test("退出后旧实例只能追加计数，旧请求和备份不能恢复两层余额", (t) => {
+  const { filePath, logger, readState } = setup(t);
+  const make = () => new HarnessBudget({ filePath, logger });
+  const a = make();
+  a.setTierFallback("test");
+  const rows = [{ key: "search_pro", available: 42, total: 100 }];
+  a.setEquities(rows);
+  a.setServiceQuotas(rows);
+  const b = make();
+  a.clearRemoteSnapshots();
+  assert.equal(JSON.parse(fs.readFileSync(filePath + ".bak")).equities, undefined);
+  b.recordRequest();
+  b.setEquities(rows);
+  b.setServiceQuotas(rows);
+  assert.equal(readState().totalCalls, 1);
+  assert.equal(readState().equities, undefined);
+  assert.equal(readState().serviceQuotas, undefined);
+  a.setEquities([{ ...rows[0], available: 5 }]);
+  b.recordRequest();
+  assert.equal(make().equityState("search_pro").remaining, 5);
+  assert.equal(readState().totalCalls, 2);
+});
+
+test("预算写入竞争时合并待写计数与清除操作", async (t) => {
+  const { filePath, logger, readState } = setup(t);
+  const a = new HarnessBudget({ filePath, logger });
+  a.setEquities([{ key: "search_pro", available: 42, total: 100 }]);
+  fs.writeFileSync(filePath + ".lock", "");
+  a.recordRequest();
+  const cleared = a.clearRemoteSnapshots();
+  a.recordRequest();
+  fs.unlinkSync(filePath + ".lock");
+  assert.equal(await cleared, true);
+  assert.equal(readState().totalCalls, 2);
+  assert.equal(readState().equities, undefined);
+});
+
+test("官网余额减去本机调用后为零，快照过期或缺项不能重新放行", (t) => {
+  const { filePath, logger } = setup(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const b = new HarnessBudget({ filePath, logger });
+  b.setTierFallback("test");
+  const row = { key: "search_pro", available: 1, total: 100 };
+  b.setEquities([row]);
+  b.record("web_search");
+  now += 16 * 60_000;
+  assert.deepEqual(b.filterTools(["web_search"]).tools, []);
+  b.setEquities([]);
+  assert.deepEqual(b.filterTools(["web_search"]).tools, []);
+  b.setEquities([row]);
+  assert.deepEqual(b.filterTools(["web_search"]).tools, ["web_search"]);
+});
+
+test("四个独立进程并发记账时退出授权，不丢计数且旧余额不复活", { timeout: 20_000 }, async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { once } = await import("node:events");
+  const { filePath, logger, readState } = setup(t);
+  const a = new HarnessBudget({ filePath, logger });
+  a.setTierFallback("test");
+  a.setEquities([{ key: "search_pro", available: 42, total: 100 }]);
+  const workers = Array.from({ length: 4 }, () => {
+    const worker = spawn(process.execPath, ["--import", "./test/runtime.mjs", "--input-type=module", "-e", `
+      import { HarnessBudget } from "./lib/budget.js";
+      const b = new HarnessBudget({ filePath: process.argv[1] });
+      process.stdin.once("data", () => {
+        for (let i = 0; i < 50; i++) b.recordRequest();
+      });
+      process.stdout.write("ready");
+    `, filePath], { stdio: ["pipe", "pipe", "inherit"] });
+    t.after(() => { if (worker.exitCode === null) worker.kill(); });
+    return { worker, ready: once(worker.stdout, "data"), done: once(worker, "exit") };
+  });
+  await Promise.all(workers.map(({ ready }) => ready));
+  for (const { worker } of workers) worker.stdin.end("go");
+  assert.equal(await a.clearRemoteSnapshots(), true);
+  assert.equal(readState().equities, undefined);
+  for (const { done } of workers) assert.equal((await done)[0], 0);
+  assert.equal(readState().totalCalls, 200);
+  assert.equal(readState().equities, undefined);
+});

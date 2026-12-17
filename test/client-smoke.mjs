@@ -107,9 +107,9 @@ const STATUS = {
   generatedAt: Date.now(),
 };
 
-function renderWith(panelMode, status = STATUS, mine = true) {
+function renderWith(panelMode, status = STATUS, mine = true, refreshError = null) {
   // Entry 的 useState 顺序：status, panel, anchor, mine
-  stateQueue = [status, panelMode, null, mine];
+  stateQueue = [status, panelMode, null, mine, false, null, refreshError];
   effectQueue = [];
   const json = JSON.stringify(entry());
   const effects = effectQueue;
@@ -123,6 +123,11 @@ const flushInitialLoad = async () => {
 };
 
 const planJson = renderWith('plan').json;
+assert.ok(planJson.includes('套餐同步 —') && planJson.includes('面板读取'));
+const partial = renderWith('budget', STATUS, true, ['equities']).json;
+assert.ok(partial.includes('权益 · 更新失败'));
+assert.ok(partial.includes('权益同步 —') && partial.includes('服务额度同步'));
+assert.ok(renderWith('plan', STATUS, true, []).json.includes('更新失败'));
 assert.ok(planJson.includes('套餐剩余'), 'plan 面板标题为「套餐剩余」');
 assert.ok(planJson.includes('42.0%'), 'plan 面板显示剩余百分比（100-58）');
 assert.ok(planJson.includes('standard'), 'plan 面板显示等级');
