@@ -534,8 +534,10 @@ test("E2 轮询 HTTP 失败且 body 不可解析时仍报 HTTP 状态（保留�
     const p = videoTool.execute({ prompt: "p" }, exec());
     p.catch(() => {});
     await flush();
-    t.mock.timers.tick(10_000);
-    await flush();
+    for (let i = 0; i < 5; i += 1) {
+      t.mock.timers.tick(10_000);
+      await flush();
+    }
     await assert.rejects(p, /查询视频任务失败：HTTP 502/);
   });
 });

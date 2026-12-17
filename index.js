@@ -247,7 +247,11 @@ export function apply(ctx, config = {}) {
   // 或静态 AK/SK（ALIBABA_CLOUD_ACCESS_KEY_ID / ALIBABA_CLOUD_ACCESS_KEY_SECRET）直连百炼 CLI 网关。
   const accessKeyIdEnv = String(config.accessKeyIdEnv || "ALIBABA_CLOUD_ACCESS_KEY_ID").trim() || "ALIBABA_CLOUD_ACCESS_KEY_ID";
   const accessKeySecretEnv = String(config.accessKeySecretEnv || "ALIBABA_CLOUD_ACCESS_KEY_SECRET").trim() || "ALIBABA_CLOUD_ACCESS_KEY_SECRET";
-  const consoleSiteOf = () => (siteState?.site === "intl" ? "international" : "domestic");
+  const consoleSiteOf = () => (
+    siteState?.site === "intl" || /ap-southeast-1|dashscope-intl/i.test(route?.endpoint ?? "")
+      ? "international"
+      : "domestic"
+  );
 
   const consoleAuth = new QwenConsoleAuth({
     ctx,
@@ -276,13 +280,20 @@ export function apply(ctx, config = {}) {
     }
   };
 
+  let quotaRefreshGen = 0;
   let tierRefreshing = null;
+  let tierPendingRerun = false;
   let tierRetryTimer = null;
   // 「60 秒后自动重试一次」必须名副其实：重试再失败不再排下一次，
   // 否则断网时每分钟 fetch+setTierFallback→budget#save 无限写盘。
   let tierRetried = false;
   const refreshTier = () => {
-    if (tierRefreshing) return tierRefreshing;
+    if (tierRefreshing) {
+      tierPendingRerun = true;
+      return tierRefreshing;
+    }
+    const startGen = quotaRefreshGen;
+    tierPendingRerun = false;
     tierRefreshing = (async () => {
       try {
         const signal = refreshSignal();
@@ -297,7 +308,7 @@ export function apply(ctx, config = {}) {
           }),
           signal,
         );
-        if (stopped) return;
+        if (stopped || startGen !== quotaRefreshGen) return;
         if (res.missing) {
           budget.setTierFallback("尚未授权额度查询（点面板「授权登录」或配置阿里云 AccessKey）");
           return;
@@ -310,8 +321,9 @@ export function apply(ctx, config = {}) {
           ...info,
           specCode: info.specCode || fallbackSpec,
         });
+        tierRetried = false;
       } catch (error) {
-        if (stopped) return;
+        if (stopped || startGen !== quotaRefreshGen) return;
         const reason = error instanceof Error ? error.message : String(error);
         budget.setTierFallback(reason);
         if (!tierRetried) {
@@ -320,7 +332,14 @@ export function apply(ctx, config = {}) {
           tierRetryTimer = typeof ctx.timeout === "function" ? ctx.timeout(retry, 60_000) : setTimeout(retry, 60_000);
         }
       } finally {
+        const needsRerun = !stopped && (quotaRefreshGen !== startGen || tierPendingRerun);
         tierRefreshing = null;
+        if (needsRerun && quotaRefreshGen !== startGen) {
+          tierPendingRerun = false;
+          refreshTier().catch(() => {});
+        } else {
+          tierPendingRerun = false;
+        }
       }
     })();
     return tierRefreshing;
@@ -330,18 +349,24 @@ export function apply(ctx, config = {}) {
   // 每 10 分钟刷新一次 + 面板点「刷新」强制回源；失败保留旧数据（面板回退静态配额）。
   const EQUITY_REFRESH_MS = 10 * 60_000;
   let equityRefreshing = null;
+  let equityPendingRerun = false;
   const refreshEquities = () => {
-    if (equityRefreshing) return equityRefreshing;
+    if (equityRefreshing) {
+      equityPendingRerun = true;
+      return equityRefreshing;
+    }
+    const startGen = quotaRefreshGen;
+    equityPendingRerun = false;
     equityRefreshing = (async () => {
       try {
         const signal = refreshSignal();
         const session = await consoleAuth.resolveCliSession({ signal });
-        if (!session || stopped) return;
+        if (!session || stopped || startGen !== quotaRefreshGen) return;
         const fetchWithRetry = async (runner) => {
           try {
             return await runner(session);
           } catch (error) {
-            if (stopped || !isAuthExpiredError(error)) throw error;
+            if (stopped || startGen !== quotaRefreshGen || !isAuthExpiredError(error)) throw error;
             const refreshed = await consoleAuth.resolveCliSession({ forceRefresh: true, signal });
             if (!refreshed) throw error;
             return await runner(refreshed);
@@ -359,7 +384,7 @@ export function apply(ctx, config = {}) {
               fetchImpl: proxyFetch, signal,
             })),
         ]);
-        if (stopped) return;
+        if (stopped || startGen !== quotaRefreshGen) return;
         let quotaUpdated = false;
         if (equityResult.status === "fulfilled") {
           budget.setEquities(equityResult.value);
@@ -373,9 +398,36 @@ export function apply(ctx, config = {}) {
           mcp.refresh();
         }
       } catch { /* 保留旧数据；下轮周期或面板刷新再试 */ }
-      finally { equityRefreshing = null; }
+      finally {
+        const needsRerun = !stopped && (quotaRefreshGen !== startGen || equityPendingRerun);
+        equityRefreshing = null;
+        if (needsRerun && quotaRefreshGen !== startGen) {
+          equityPendingRerun = false;
+          refreshEquities().catch(() => {});
+        } else {
+          equityPendingRerun = false;
+        }
+      }
     })();
     return equityRefreshing;
+  };
+
+  /** AK/SK 凭据变更或站点切换后统一触发额度重刷：清除失活态旧快照并防在途竞态。 */
+  const handleQuotaAuthChanged = async ({ clearIfNone = false } = {}) => {
+    if (stopped) return;
+    quotaRefreshGen += 1;
+    consoleAuth.invalidateTokenCache();
+    if (clearIfNone) {
+      const authNow = await consoleAuth.authState();
+      if (stopped) return;
+      if (authNow.mode === "none") {
+        budget.clearRemoteSnapshots();
+        budget.setTierFallback("尚未授权额度查询（点面板「授权登录」或配置阿里云 AccessKey）");
+        mcp.refresh();
+        return;
+      }
+    }
+    await Promise.allSettled([refreshTier(), refreshEquities()]);
   };
 
   const makeTimer = (fn, ms) => (typeof ctx.interval === "function" ? ctx.interval(fn, ms) : setInterval(fn, ms));
@@ -605,6 +657,7 @@ export function apply(ctx, config = {}) {
       catalog.retarget(route.modelsUrl);
       ctx.logger?.info?.(`${name}: Token Plan 站点判定为 ${result.site}（${result.reason}），端点已切到 ${route.endpoint}`);
       notifyCatalogUpdated();
+      handleQuotaAuthChanged().catch(() => {});
     } catch (error) {
       if (stopped || gen !== siteGen) return;
       const keptSite = siteState.site === "intl" ? "intl" : "cn";
@@ -677,14 +730,13 @@ export function apply(ctx, config = {}) {
   // 站点门控已内置到 QwenTokenPlanAdapter 的 prepareCall() 与 stream()（通过 awaitSite），
   // 保证 DSH 0.3 的 prepareCall 路径与 0.2 的 stream 路径均在首轮请求前完成站点判定。
 
-  // 监听 AK/SK 凭据热更新，立即清缓存并刷新额度面板。
+  // 监听 AK/SK 凭据热更新，立即清缓存并刷新额度面板（清除 AK/SK 且无 OAuth 时同时清旧快照）。
   ctx.effect(() => {
     if (typeof ctx.on !== "function") return () => {};
     const watchedAkRefs = new Set([accessKeyIdEnv, accessKeySecretEnv]);
     const onAkUpdate = (ref) => {
       if (stopped || !watchedAkRefs.has(String(ref ?? ""))) return;
-      consoleAuth.invalidateTokenCache();
-      Promise.allSettled([refreshTier(), refreshEquities()]).catch(() => {});
+      handleQuotaAuthChanged({ clearIfNone: true }).catch(() => {});
     };
     const off = ctx.on("credentials/reference-updated", onAkUpdate);
     return () => { try { if (typeof off === "function") off(); else ctx.off?.("credentials/reference-updated", onAkUpdate); } catch { /* best effort */ } };
@@ -775,8 +827,16 @@ export function apply(ctx, config = {}) {
               return json(res, 200, await statusPayload());
             }
             if (req.method === "POST" && sub === "logout") {
+              quotaRefreshGen += 1;
               consoleAuth.logout();
-              budget.setTierFallback("已退出阿里云 OAuth 授权");
+              const authNow = await consoleAuth.authState();
+              if (authNow.mode === "none") {
+                budget.clearRemoteSnapshots();
+                budget.setTierFallback("已退出阿里云 OAuth 授权");
+                mcp.refresh();
+              } else {
+                await Promise.allSettled([refreshTier(), refreshEquities()]);
+              }
               return json(res, 200, await statusPayload());
             }
             if (sub === "credentials") {
@@ -805,8 +865,7 @@ export function apply(ctx, config = {}) {
                     mcp.rearm?.();
                   }
                   if (ref === accessKeyIdEnv || ref === accessKeySecretEnv) {
-                    consoleAuth.invalidateTokenCache();
-                    Promise.allSettled([refreshTier(), refreshEquities()]).catch(() => {});
+                    handleQuotaAuthChanged({ clearIfNone: true }).catch(() => {});
                   }
                 },
               });
@@ -830,10 +889,18 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     // 先定站点再拉目录：否则第一次目录刷新会打到旧站点，白跑一趟还可能覆盖成错目录。
     // 不 await 整个 effect：那会把三个定时器的注册也推迟到探测之后（cordis 异步 effect 语义）。
-    if (autoEndpoint) resolveSite().then(catalogTick).catch(() => {});
-    else catalogTick();
-    tierTick();
-    refreshEquities().catch(() => {});
+    if (autoEndpoint) {
+      resolveSite().then(() => {
+        if (stopped) return;
+        catalogTick();
+        tierTick();
+        refreshEquities().catch(() => {});
+      }).catch(() => {});
+    } else {
+      catalogTick();
+      tierTick();
+      refreshEquities().catch(() => {});
+    }
     const catalogTimer = makeTimer(catalogTick, refreshMinutes * 60_000);
     const tierTimer = makeTimer(tierTick, tierRefreshHours * 3_600_000);
     const equityTimer = makeTimer(() => { if (!stopped) refreshEquities().catch(() => {}); }, EQUITY_REFRESH_MS);

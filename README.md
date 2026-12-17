@@ -46,7 +46,7 @@ A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitleme
 dsh-qwen-token-plan-full
 ```
 
-DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.12`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.12`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
+DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.15`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.15`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
 
 **B. 命令行**
 
@@ -287,9 +287,9 @@ Node 的 `fetch` 默认**不读系统代理设置**，所以即使系统代理�
 **每行末尾带消耗来源标签**（v0.5.0 起）：绿色「权益」= 这次真在扣套餐单列的权益额度；
 黄色「Credits」= 这项还没走通 MCP，调用在花套餐 Credits。下方「权益通道」一行显示
 `已连通 n/7`；没配百炼按量付费 Key 时直接写明「现在每次调用都在花 Credits」并给出凭据名。
-弹层交互仿模型切换器：无按钮，点徽标即打开并强制回源刷新，点弹层外任意处（透明遮罩）关闭，
+弹层交互仿模型切换器：无独立的手动「刷新 / 关闭」工具栏按钮（仅套餐面板内置阿里云 OAuth 授权登录 / 退出授权操作），点徽标即打开并强制回源刷新，点弹层外任意处（透明遮罩）关闭，
 Esc 也可关闭。数据同源口径：套餐剩余 = 网关 `per1MonthPercentage` 取反，Credits 按月配额折算。
-数据走同源只读路由 `GET /qwen-token-plan-full/status`、`POST /qwen-token-plan-full/refresh`。
+数据与操作均走同源受守卫保护的本地路由：`GET /qwen-token-plan-full/status`、`POST /qwen-token-plan-full/refresh`、`POST /qwen-token-plan-full/login`、`POST /qwen-token-plan-full/login/cancel`、`POST /qwen-token-plan-full/logout`、`GET|POST|DELETE /qwen-token-plan-full/credentials`。
 
 ## Harness 权益 MCP 通道（v0.5.0 起）
 
@@ -451,6 +451,20 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.15（2026-12-17，全量代码审查修复：SSRF/凭据校验、OAuth/国际站/MCP 按需加载加固与调色板 UI 统一）
+
+- **安全与凭据校验加固**：
+  - `lib/credential-route.js` / `lib/client.js`：修复 `ENV=VALUE` 正则误拦以 `=`/`==` 结尾的 Base64 密钥问题。
+  - `lib/media-tools.js`：补齐 IPv6 SSRF 防护（`64:ff9b:1::/48`、`2002::/16`、`2001::/32`）、空主机名 fail-closed、同步拒绝带账密 URL（且不回显凭据），并在 `assertHostDnsSafe` 接入 `signal` 竞争中止；`saveInlineImage` 补解码前大小校验、魔数验证与 `.part` 原子写清理。
+- **OAuth / 国际站 / 网关 / 预算可靠性修复**：
+  - `lib/console-auth.js` / `lib/gateway.js` / `lib/budget.js` / `index.js`：合并并发 `start()`、引入 `#authEpoch` + 回调 `AbortController` 杜绝取消/退出后会话复活、校验 `saveOAuthSession()` 返回值；轮换 `refresh_token` 立即落盘、缓存 STS `AUTH_EXPIRED` 自动重换、按站点串行刷新避免 `:normal`/`:force` 双花；修复手工/自动国际站识别与刷新、`POST /logout` 保护激活中的 AK/SK、新增 `budget.clearRemoteSnapshots()` 与 `0o600` 原子 `.bak`；HTTP 403 不再误判为 `authExpired`；按对解析 AK/SK、`.env` 按 `(mtimeMs, size)` 缓存并修复行内 `#` 注释与同名覆盖；Windows `openSystemBrowser` 改用 PowerShell。
+- **MCP 权益、媒体工具、协议与目录修复**：
+  - `lib/mcp-equity.js` / `lib/media-tools.js`：动态解析 `tools` 并惰性挂 `tools.guard`（消除冷启动时序竞态）；`pendingCalls` 超时自动回收 + 缺 Key 强制卸载；`callTool()` 优先读作用域内工具并在同服未命中时按需 `load_tools`；拦截 MCP `isError: true` 避免误扣权益与下载错误页；权益预检尊重 `budget.enabled === false` 且余量不足 `n` 时回退 Credits；视频轮询重试瞬断 HTTP 408/429/5xx。
+  - `lib/content.js` / `lib/chat.js` / `lib/responses-sse.js` / `lib/catalog.js` / `lib/adapter.js` / `lib/harness.js`：Responses 支持历史助手 `image` 文本投影、Chat 跳过助手 `file` 与空文本片段并修复纯 `tool-addition`/`tool-removal` 元数据消息误裁思维链与插空 user 问题；统一 `content_filter` → `CONTENT_REFUSED` 与 `cache_creation_input_tokens`；并发 `reprobe` 排队且 `/models` 成功前不清空探测缓存；`prompt_cache_key` 压缩至 41 字符、`prepareCall` 快照不撕裂、辅助降档先解 `reasoningAliases`；补齐图片并发缩放限流（6）、`NO_PROXY=""` 修复、单调时钟 `performance.now()` 与 `package.json` `peerDependenciesMeta`。
+- **前端 UI 与 `dsh-opencode-palette` 配色统一**：
+  - `lib/client.js`：补 `.qtpf-panel` `box-sizing: border-box`（修复 350px 致左边缘裁切）、保存按钮改用 `--dsw-alias-button-primary-fill` + `--dsw-alias-label-primary-foreground`、弹层优先 `--dsw-alias-bg-overlay` 跟随调色板、提升 `a.qtpf-btn` / `h4.qtpf-cfg-title` / `code.qtpf-cfg-code` 选择器权重、替换 `--dsw-font-mono` 为 `--ds-font-family-code` 并拆分 `font:` 简写、来源标签改 `color-mix` 自适应配色；接入「退出授权」按钮、`Entry` 补 `mountedRef` / 超时保护、`React.createElement` 调用与窄面板换行保护。
+- **验证**：新增 `test/audit-2026-12-17.test.js`（13 组端到端与回归用例），22 个测试文件 + `client-smoke.mjs` 全部通过。
 
 ## v0.7.14（2026-12-17，额度鉴权全面免 Cookie：阿里云官方 OAuth 2.0 + AK/SK 直连）
 

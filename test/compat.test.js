@@ -440,23 +440,24 @@ test('image tool gates n against remaining entitlement on the MCP channel',async
       }});
     const imageTool=definitions[0];
     const exec={agent:{},signal:new AbortController().signal};
-    // 剩 1 张 + n=4 → 拒绝并说明剩余量，既不调上游也不发 HTTP、不记账。
-    await assert.rejects(imageTool.execute({prompt:'p',n:4},exec),/仅剩 1 张/);
-    assert.equal(calls.length,0,'额度不足时不得先调上游再算账');
-    assert.equal(apiCalls,0,'额度不足时不得回落模型 API 偷偷花 Credits');
-    assert.deepEqual(recorded,[]);
+    // 剩 1 张 + n=4 → 0 < freeCapacity < n 时跳过 MCP（不扣按量付费、不记权益账），回落模型 API（花 Credits）。
+    const partialFallback=await imageTool.execute({prompt:'p',n:4},exec);
+    assert.equal(calls.length,0,'剩余免费额度不足 n 时不得调 MCP 穿透按量付费');
+    assert.equal(apiCalls,1,'0 < freeCapacity < n 时应回落模型 API 走 Credits');
+    assert.equal(partialFallback.model,'image');
+    assert.deepEqual(recorded,[],'回落模型 API 不得记权益账');
     // 剩 1 张 + n=1 → 走 MCP 生成，按实际张数（1）记权益账。
     const result=await imageTool.execute({prompt:'p',n:1},exec);
     assert.equal(result.count,1);
     assert.equal(result.model,'mcp:text_to_image','走的是 MCP 通道');
-    assert.equal(apiCalls,0,'权益通道不该打模型生成端点');
+    assert.equal(apiCalls,1,'权益通道不该再打模型生成端点');
     assert.deepEqual(recorded,[['image_generation',1]]);
     // 额度耗尽（remaining=0）→ MCP 不再可用，自动回落模型 API（用户选定策略），
     // 这一次花 Credits，因此既不记权益账也不被权益余额拦住。
     remaining=0;
     const fallback=await imageTool.execute({prompt:'p',n:1},exec);
     assert.equal(fallback.model,'image');
-    assert.equal(apiCalls,1);
+    assert.equal(apiCalls,2);
     assert.deepEqual(recorded,[['image_generation',1]],'回落通道不记权益账');
     dispose();
   } finally { rmSync(dir,{recursive:true,force:true}); }
