@@ -46,7 +46,7 @@ A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitleme
 dsh-qwen-token-plan-full
 ```
 
-DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.16`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.16`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
+DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.17`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.17`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
 
 **B. 命令行**
 
@@ -454,6 +454,15 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.17（2026-12-20，模型目录同步与流式兼容性）
+
+- 排队的手动重探在出队后才开始计算目录和探测超时，卸载插件仍会取消任务。
+- 流式回复兼容 CR、LF、CRLF 混合换行和跨分片分隔符。
+- 打开额度面板可查看模型目录状态、进度和本轮探测请求数。请求数不等同于扣费次数。过期数据保留上次同步时间并标注缓存。
+- 点击「导出脱敏诊断」在本机保存 JSON。文件包含插件名、目录状态、进度、探测请求数和同步时间戳（毫秒），不含密钥、账号、会话正文或原始错误。
+- GitHub Actions 在推送、拉取请求或手动触发时运行回归。使用 Node.js 24，执行 `npm ci --prefix .github/ci --ignore-scripts` 安装锁定依赖后，在仓库根目录运行 `DSH_TEST_NODE="$(command -v node)" DSH_TEST_RUNTIME="$PWD/.github/ci" node test/run.mjs` 和 `node .github/ci/diagnostics.mjs`。测试需要本机回环端口，无需真实模型凭据。
+- 可锁定 `dsh-qwen-token-plan-full@0.7.17` 或 `github:Fushena/dsh-qwen-token-plan-full#v0.7.17`。
 
 ## v0.7.16（2026-12-17，流式回复完整性、额度保护与多实例记账）
 

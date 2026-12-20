@@ -124,6 +124,13 @@ const flushInitialLoad = async () => {
 
 const planJson = renderWith('plan').json;
 assert.ok(planJson.includes('套餐同步 —') && planJson.includes('面板读取'));
+const estimated = renderWith('plan', {
+  ...STATUS, tier: { ...STATUS.tier, resetTime: null, fetchedAt: 'invalid' },
+  usage: { ...STATUS.usage, periodAnchorSource: 'estimated' },
+  provider: { probing: true },
+}).json;
+assert.ok(estimated.includes('（估算）') && !estimated.includes('Invalid Date'));
+assert.ok(estimated.includes('模型规格探测中') && !estimated.includes('模型目录 · 空闲'));
 const partial = renderWith('budget', STATUS, true, ['equities']).json;
 assert.ok(partial.includes('权益 · 更新失败'));
 assert.ok(partial.includes('权益同步 —') && partial.includes('服务额度同步'));

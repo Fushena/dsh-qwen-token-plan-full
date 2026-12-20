@@ -443,11 +443,12 @@ export function apply(ctx, config = {}) {
     if (typeof ctx.emit === "function") ctx.emit("llm/models-updated", providerId);
     if (typeof ctx.llm?.emitAdaptersUpdated === "function") ctx.llm.emitAdaptersUpdated();
   };
-  let probingCount = 0;
   let feedTriggerTimer = null;
   const refreshCatalog = (options = {}) => {
     const { foreground = false, ...rest } = options;
-    const task = catalog.refresh(refreshSignal(), { probeSignal: probeSignal(), ...rest }).then((updated) => {
+    // 信号工厂交给 catalog：排队期间不启动超时计时，出队执行时才创建新的 30s/180s 预算；
+    // 工厂内部仍组合 lifetime.signal，卸载取消不会被延迟。
+    const task = catalog.refresh(refreshSignal, { probeSignal, ...rest }).then((updated) => {
       if (updated) notifyCatalogUpdated();
       return updated;
     });
@@ -455,7 +456,6 @@ export function apply(ctx, config = {}) {
     // 目录部分（/models，30s 预算）与探测部分（180s）之间没有可观测的分界点，
     // 所以前台只给 task 一个短观察窗：窗内完成就用真结果，否则先回旧快照。
     // 任务本身**不取消**（探测已在跑，取消等于白花钱），完成后若目录更新则补跑一次 triggerFeed。
-    probingCount += 1;
     let timedOut = false;
     let fgTimer = null;
     const clearFgTimer = () => {
@@ -468,7 +468,6 @@ export function apply(ctx, config = {}) {
       if (timedOut && updated && !stopped && feed) triggerFeed();
     }).catch(() => {}).finally(() => {
       clearFgTimer();
-      probingCount = Math.max(0, probingCount - 1);
     });
     return Promise.race([
       task,
@@ -524,6 +523,7 @@ export function apply(ctx, config = {}) {
 
   const statusPayload = async () => {
     const snapshot = catalog.snapshot();
+    const catalogRefresh = catalog.refreshStatus();
     const mcpStatus = mcp.status();
     // 只取一次：status() 内部会 rollover + 逐项算余额，重复调用既浪费又可能拿到不同瞬时值。
     const budgetStatus = budget.status();
@@ -557,13 +557,15 @@ export function apply(ctx, config = {}) {
         // 只有 lastError 里的 probe-incomplete 痕迹能说明「规格是保守推断出来的」。
         catalogError: catalog.lastError ?? null,
         // 探测是否还在后台跑：面板据此显示「规格探测中」，而不是让用户以为卡住了。
-        probing: probingCount > 0,
+        probing: catalogRefresh.probing,
         // 面板要能看出「这把 key 到底落在哪个站点」，否则跨境 401 时无从排查。
         endpoint: route.endpoint,
         site: siteState.site,
         siteReason: siteState.reason,
         requestTimeoutMs: adapter.requestTimeoutMs,
       },
+      // 统一刷新状态：排队/探测中/完成、探测进度与真实探测请求次数。
+      catalogRefresh,
       // 观察模式状态：registerProvider=false 时聊天不经过本插件，计数来自 session/event 旁路。
       observe: { registerProvider, watchedProviders: [...watched] },
       // 目录补货状态：lastAdded/lastError/seenCount 供面板与排查。

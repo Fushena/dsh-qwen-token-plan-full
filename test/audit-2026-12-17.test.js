@@ -817,9 +817,17 @@ test("P1-11: catalog queues upgraded reprobe during plain refresh and preserves 
 
   const p1 = cat.refresh();
   await new Promise((r) => setTimeout(r, 10));
-  const p2 = cat.refresh(undefined, { reprobe: true });
+  let starts = 0;
+  const budget = () => { starts++; return AbortSignal.timeout(30_000); };
+  const p2 = cat.refresh(budget, { reprobe: true, probeSignal: budget });
+  assert.equal(starts, 0, "queued job must not start either timeout");
+  assert.equal(cat.refreshStatus().state, "queued");
   releaseFirst();
   await Promise.all([p1, p2]);
+  assert.equal(starts, 2, "both budgets start at dispatch");
+  assert.equal(cat.refreshStatus().state, "completed");
+  assert.equal(cat.refreshStatus().progress.percent, 100);
+  assert.ok(cat.refreshStatus().probeRequests > 0);
   assert.equal(modelsCalls, 2, "upgraded reprobe:true must run follow-up refresh instead of being dropped");
   const probesAfterReprobe = probeCalls;
   assert.ok(probesAfterReprobe > 0);
