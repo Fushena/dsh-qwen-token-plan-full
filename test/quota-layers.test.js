@@ -294,3 +294,13 @@ test("L12 订阅周期翻页：第一层本地计数是账号级，不得跟着�
   assert.deepEqual(after.byEquity, {}, "第二层随周期清零");
   assert.equal(after.byService.image_generation, 3, "第一层是账号级试用额度，跨周期保留");
 });
+
+test("HTTP 200 内层 Bad Request 属于服务额度请求失败，不触发 OAuth 续期", async () => {
+  const { fetchServiceQuotas, isAuthExpiredError } = await import("../lib/gateway.js");
+  await assert.rejects(fetchServiceQuotas({
+    token: "test",
+    fetchImpl: async () => Response.json({
+      code: "200", data: { success: false, httpStatus: 200, errorCode: "Bad Request", errorMsg: "private-detail" },
+    }),
+  }), error => !isAuthExpiredError(error) && error.apiCode === "Bad Request" && !error.message.includes("private-detail"));
+});

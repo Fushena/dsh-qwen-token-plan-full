@@ -232,6 +232,13 @@ export function apply(ctx, config = {}) {
   }
 
   const refreshSignal = () => AbortSignal.any([lifetime.signal, AbortSignal.timeout(30_000)]);
+  // 原始网关报文可能含账号或请求信息，面板只接收固定原因。
+  const errorText = (error) => {
+    if (error?.apiCode === "Bad Request") return "阿里云拒绝了查询请求，暂时无法获取数据";
+    if (isAuthExpiredError(error)) return "授权已过期，请重新授权";
+    if (error?.name === "TimeoutError") return "查询超时";
+    return "暂时无法获取数据";
+  };
   // 能力探测要独立预算：每个新模型 11 次串行真实生成请求，30s 的目录刷新预算装不下。
   // 2026-11-18 线上实测同一个 qwen4-max-preview：30s → 只发出 10 个请求、maxTokens
   // 探成 131072；180s → 11 个请求、393216（真值）。被掐的位置随网络抖动而变，
@@ -281,6 +288,16 @@ export function apply(ctx, config = {}) {
   };
 
   let quotaRefreshGen = 0;
+  // 服务免费额度接口在部分站点/账号上会稳定返回 Bad Request，重试没有意义，
+  // 且面板每次打开/刷新都会再打一次。只对服务额度这一路单独退避 30 分钟：
+  // 套餐信息、套餐权益照常刷新；凭据或站点切换时由 handleQuotaAuthChanged 重置。
+  const SERVICE_QUOTA_BACKOFF_MS = 30 * 60_000;
+  let serviceQuotaBackoffUntil = 0;
+  const SERVICE_QUOTA_SKIPPED = Symbol("service-quota-skipped");
+  const serviceQuotaBackoffText = () => {
+    const left = Math.max(1, Math.ceil((serviceQuotaBackoffUntil - Date.now()) / 60_000));
+    return `阿里云拒绝了服务额度查询，约 ${left} 分钟后重试`;
+  };
   let tierRefreshing = null;
   let tierPendingRerun = false;
   let tierRetryTimer = null;
@@ -359,10 +376,17 @@ export function apply(ctx, config = {}) {
     const startGen = quotaRefreshGen;
     equityPendingRerun = false;
     equityRefreshing = (async () => {
+      const failures = {};
       try {
         const signal = refreshSignal();
         const session = await consoleAuth.resolveCliSession({ signal });
-        if (!session || stopped || startGen !== quotaRefreshGen) return;
+        if (stopped || startGen !== quotaRefreshGen) return failures;
+        if (!session) {
+          const reason = "尚未授权额度查询（点面板「授权登录」或配置阿里云 AccessKey）";
+          failures.equities = reason;
+          if (config.serviceQuotas !== false) failures.serviceQuotas = reason;
+          return failures;
+        }
         const fetchWithRetry = async (runner) => {
           try {
             return await runner(session);
@@ -373,31 +397,57 @@ export function apply(ctx, config = {}) {
             return await runner(refreshed);
           }
         };
+        const serviceQuotasEnabled = config.serviceQuotas !== false;
+        const serviceBackedOff = serviceQuotasEnabled && serviceQuotaBackoffUntil > Date.now();
         const [equityResult, serviceResult] = await Promise.allSettled([
           fetchWithRetry((s) => fetchEquityInfo({
             token: s.token, site: s.site, region: s.region, gatewayOrigin: s.gatewayOrigin,
             fetchImpl: proxyFetch, signal,
           })),
-          config.serviceQuotas === false
-            ? Promise.resolve(null)
-            : fetchWithRetry((s) => fetchServiceQuotas({
-              token: s.token, site: s.site, region: s.region, gatewayOrigin: s.gatewayOrigin,
-              fetchImpl: proxyFetch, signal,
-            })),
+          serviceQuotasEnabled
+            ? (serviceBackedOff
+              ? Promise.resolve(SERVICE_QUOTA_SKIPPED)
+              : fetchWithRetry((s) => fetchServiceQuotas({
+                token: s.token, site: s.site, region: s.region, gatewayOrigin: s.gatewayOrigin,
+                fetchImpl: proxyFetch, signal,
+              })))
+            : Promise.resolve(null),
         ]);
-        if (stopped || startGen !== quotaRefreshGen) return;
+        if (stopped || startGen !== quotaRefreshGen) return failures;
         let quotaUpdated = false;
         if (equityResult.status === "fulfilled") {
           budget.setEquities(equityResult.value);
           quotaUpdated = true;
+        } else {
+          failures.equities = errorText(equityResult.reason);
         }
-        if (serviceResult.status === "fulfilled" && serviceResult.value !== null) {
-          budget.setServiceQuotas(serviceResult.value);
-          quotaUpdated = true;
+        if (serviceQuotasEnabled) {
+          if (serviceResult.status === "fulfilled" && serviceResult.value === SERVICE_QUOTA_SKIPPED) {
+            failures.serviceQuotas = serviceQuotaBackoffText();
+          } else if (serviceResult.status === "fulfilled" && serviceResult.value !== null) {
+            serviceQuotaBackoffUntil = 0;
+            budget.setServiceQuotas(serviceResult.value);
+            quotaUpdated = true;
+          } else {
+            failures.serviceQuotas = serviceResult.status === "rejected"
+              ? errorText(serviceResult.reason)
+              : "服务免费额度返回为空";
+            if (serviceResult.status === "rejected" && serviceResult.reason?.apiCode === "Bad Request") {
+              serviceQuotaBackoffUntil = Date.now() + SERVICE_QUOTA_BACKOFF_MS;
+            }
+          }
         }
         if (quotaUpdated) mcp.refresh();
-        return equityResult.status === "fulfilled" && serviceResult.status === "fulfilled";
-      } catch { /* 保留旧数据；下轮周期或面板刷新再试 */ }
+        return failures;
+      } catch (error) {
+        // 保留旧数据；把具体失败原因交给面板，下轮周期或面板刷新再试。
+        if (!stopped && startGen === quotaRefreshGen) {
+          const reason = errorText(error);
+          failures.equities = failures.equities || reason;
+          if (config.serviceQuotas !== false) failures.serviceQuotas = failures.serviceQuotas || reason;
+        }
+        return failures;
+      }
       finally {
         const needsRerun = !stopped && (quotaRefreshGen !== startGen || equityPendingRerun);
         equityRefreshing = null;
@@ -416,6 +466,7 @@ export function apply(ctx, config = {}) {
   const handleQuotaAuthChanged = async ({ resetSnapshots = false } = {}) => {
     if (stopped) return;
     const gen = ++quotaRefreshGen;
+    serviceQuotaBackoffUntil = 0;
     consoleAuth.invalidateTokenCache();
     if (resetSnapshots) {
       await budget.clearRemoteSnapshots();
@@ -531,6 +582,8 @@ export function apply(ctx, config = {}) {
     return {
       ...budgetStatus,
       serviceQuotasEnabled: config.serviceQuotas !== false,
+      serviceQuotaRetryAt: config.serviceQuotas !== false && serviceQuotaBackoffUntil > Date.now()
+        ? serviceQuotaBackoffUntil : null,
       // Harness 权益 MCP 通道状态：面板据此标注每项权益此刻花的是「权益额度」还是「Credits」。
       mcp: mcpStatus,
       // 逐项通道：equity = 走 MCP 扣免费额度；credits = 走模型 API 扣 Credits。
@@ -814,12 +867,21 @@ export function apply(ctx, config = {}) {
               const [tier, models, equities] = await Promise.allSettled([refreshTier(), catalogThenFeed, refreshEquities()]);
               const status = await statusPayload();
               const refreshFailed = [];
+              const refreshErrors = {};
               if (tier.value !== true) refreshFailed.push("plan");
-              if (equities.value !== true) refreshFailed.push("equities");
+              const quotaErrors = equities.status === "rejected"
+                ? { equities: errorText(equities.reason) }
+                : (equities.value && typeof equities.value === "object" ? equities.value : {});
+              for (const key of ["equities", "serviceQuotas"]) {
+                if (key === "serviceQuotas" && config.serviceQuotas === false) continue;
+                if (!quotaErrors[key]) continue;
+                refreshFailed.push(key);
+                refreshErrors[key] = quotaErrors[key];
+              }
               if (models.status === "rejected" || (!status.provider.probing && status.provider.catalogError)) {
                 refreshFailed.push("models");
               }
-              return json(res, 200, { ...status, refreshFailed });
+              return json(res, 200, { ...status, refreshFailed, refreshErrors });
             }
             if (req.method === "POST" && sub === "feed") {
               if (!feed) return json(res, 404, { error: "feed disabled" });
@@ -837,6 +899,7 @@ export function apply(ctx, config = {}) {
             }
             if (req.method === "POST" && sub === "logout") {
               const gen = ++quotaRefreshGen;
+              serviceQuotaBackoffUntil = 0;
               consoleAuth.logout();
               const authNow = await consoleAuth.authState();
               if (gen !== quotaRefreshGen) return json(res, 200, await statusPayload());

@@ -131,6 +131,15 @@ const estimated = renderWith('plan', {
 }).json;
 assert.ok(estimated.includes('（估算）') && !estimated.includes('Invalid Date'));
 assert.ok(estimated.includes('模型规格探测中') && !estimated.includes('模型目录 · 空闲'));
+const serviceFailure = { failed: ['serviceQuotas'], errors: { serviceQuotas: '阿里云拒绝了查询请求，暂时无法获取数据' } };
+const servicePanel = renderWith('budget', STATUS, true, serviceFailure).json;
+assert.ok(servicePanel.includes('阿里云拒绝了本次查询') && !servicePanel.includes('权益 · 更新失败'));
+assert.ok(!renderWith('budget', { ...STATUS, serviceQuotasEnabled: false }, true, serviceFailure).json.includes('阿里云拒绝了本次查询'));
+const pausedService = { ...STATUS, serviceQuotaRetryAt: Date.now() + 1800000 };
+const pausedView = renderWith('budget', pausedService, true, serviceFailure).json;
+assert.ok(pausedView.includes('查看我的试用') && pausedView.includes('后再次查询'));
+assert.ok(!pausedView.includes('阿里云拒绝了本次查询') && !pausedView.includes('点徽标重试'));
+assert.ok(!renderWith('plan', pausedService, true, serviceFailure).json.includes('查看我的试用'));
 const partial = renderWith('budget', STATUS, true, ['equities']).json;
 assert.ok(partial.includes('权益 · 更新失败'));
 assert.ok(partial.includes('权益同步 —') && partial.includes('服务额度同步'));

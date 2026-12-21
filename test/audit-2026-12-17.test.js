@@ -459,17 +459,33 @@ test("P1-6b: budget clearRemoteSnapshots, disabled serviceQuotaState, fractional
   }
 });
 
-test("P1-6c: index consoleSiteOf detects manual intl endpoint and POST /logout preserves active AK/SK", async () => {
+test("P1-6c: index consoleSiteOf detects manual intl endpoint and POST /logout preserves active AK/SK", async (t) => {
   const { home, restore } = isolateHome("qtpf-index-p1-");
   const prevDshHome = process.env.DSH_HOME;
   process.env.DSH_HOME = path.join(home, ".dsh");
   const prevFetch = globalThis.fetch;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   const seenUrls = [];
   let failEquities = false;
+  let failService = true;
+  let serviceCalls = 0;
+  let equityCalls = 0;
+  let tierCalls = 0;
   globalThis.fetch = async (url) => {
     const u = String(url);
     seenUrls.push(u);
-    if (failEquities && u.includes("queryTokenPlanEquityInfo")) return new Response("offline", { status: 503 });
+    if (u.includes("ListBailianFreetier")) {
+      serviceCalls += 1;
+      if (failService) return Response.json({
+        code: "200", data: { success: false, httpStatus: 200, errorCode: "Bad Request", errorMsg: "Bad Request" }
+      });
+    }
+    if (u.includes("queryTokenPlanEquityInfo")) {
+      equityCalls += 1;
+      if (failEquities) return new Response("offline", { status: 503 });
+    }
+    if (u.includes("subscription")) tierCalls += 1;
     if (u.includes("/modelstudio/cli/generateAccessToken")) {
       return new Response(JSON.stringify({ cliAccessToken: "cli-intl" }), { status: 200 });
     }
@@ -514,7 +530,7 @@ test("P1-6c: index consoleSiteOf detects manual intl endpoint and POST /logout p
       mediaTools: false,
       catalogFeed: false,
       proxy: "none",
-      serviceQuotas: false,
+      serviceQuotas: true,
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.ok(seenUrls.some((u) => u.includes("bailian-singapore-cs.alibabacloud.com")), "manual intl endpoint must route console gateway to international site");
@@ -531,16 +547,72 @@ test("P1-6c: index consoleSiteOf detects manual intl endpoint and POST /logout p
     assert.equal(payload.auth.mode, "aksk");
     assert.equal(payload.tier.source, "gateway", "POST /logout must not clobber active AK/SK tier");
 
+    async function refresh(expected) {
+      let response;
+      await routeHandler(
+        { method: "POST", url: "/qwen-token-plan-full/refresh", headers: { host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" }, socket: { remoteAddress: "127.0.0.1" } },
+        { writeHead(s) { assert.equal(s, 200); }, end(b) { response = JSON.parse(b); } },
+      );
+      assert.deepEqual(response.refreshFailed.filter(k => k !== "models").sort(), expected);
+      assert.deepEqual(Object.keys(response.refreshErrors).sort(), expected);
+      for (const key of expected) assert.ok(response.refreshErrors[key]?.trim());
+      assert.equal(response.tier.source, "gateway");
+      return response;
+    }
+
+    // 启动首轮 ListBailianFreetier 返回 Bad Request 后进入 30 分钟单独退避
+    const serviceCallsAfterBoot = serviceCalls;
+    assert.equal(serviceCallsAfterBoot, 2, "启动与退出授权后各查询一次");
+
+    const equityCallsBefore = equityCalls;
+    const tierCallsBefore = tierCalls;
+    now += 1_000;
+    const serviceOnly = await refresh(["serviceQuotas"]);
+    assert.equal(serviceOnly.serviceQuotaRetryAt, now - 1000 + 30 * 60_000);
+    assert.equal(serviceCalls, serviceCallsAfterBoot, "Bad Request 退避期内不再请求服务免费额度");
+    assert.ok(equityCalls > equityCallsBefore, "服务额度退避期间套餐权益仍继续刷新");
+    assert.ok(tierCalls > tierCallsBefore, "服务额度退避期间套餐信息仍继续刷新");
+    assert.match(serviceOnly.refreshErrors.serviceQuotas, /阿里云拒绝.*30 分钟后重试/);
+    assert.equal(serviceOnly.equitiesFetchedAt, now);
+    assert.ok(!JSON.stringify(serviceOnly).includes("Bad Request"));
+
+    // 未满 30 分钟即使上游已恢复，服务额度仍保持退避，套餐与权益照常刷新
+    failService = false;
+    const equityCallsMid = equityCalls;
+    const tierCallsMid = tierCalls;
+    now += 29 * 60_000;
+    const stillBackedOff = await refresh(["serviceQuotas"]);
+    assert.equal(serviceCalls, serviceCallsAfterBoot, "未满 30 分钟仍跳过服务免费额度请求");
+    assert.ok(equityCalls > equityCallsMid && tierCalls > tierCallsMid, "退避期内套餐与权益持续刷新");
+    assert.equal(stillBackedOff.equitiesFetchedAt, now);
+    assert.match(stillBackedOff.refreshErrors.serviceQuotas, /阿里云拒绝.*1 分钟后重试/);
+
+    // 满 30 分钟退避到期后恢复服务额度请求，同时验证双向分离（仅权益失败）
+    now += 60_000;
     failEquities = true;
-    await routeHandler(
-      { method: "POST", url: "/qwen-token-plan-full/refresh", headers: { host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" }, socket: { remoteAddress: "127.0.0.1" } },
-      { writeHead(s) { statusCode = s; }, end(b) { bodyText = b; } },
-    );
-    const partial = JSON.parse(bodyText);
-    assert.equal(statusCode, 200);
-    assert.ok(partial.refreshFailed.includes("equities"));
-    assert.ok(!partial.refreshFailed.includes("plan"));
-    assert.equal(partial.tier.source, "gateway");
+    const equityOnly = await refresh(["equities"]);
+    assert.equal(serviceCalls, serviceCallsAfterBoot + 1, "满 30 分钟后应恢复请求服务免费额度");
+    assert.equal(equityOnly.equitiesFetchedAt, stillBackedOff.equitiesFetchedAt);
+    assert.equal(equityOnly.serviceQuotasFetchedAt, now);
+
+    // 双向分离（两者同失败），服务额度再次 Bad Request 重新进入 30 分钟退避
+    now += 1_000;
+    failService = true;
+    const both = await refresh(["equities", "serviceQuotas"]);
+    assert.equal(serviceCalls, serviceCallsAfterBoot + 2);
+    assert.equal(both.serviceQuotasFetchedAt, equityOnly.serviceQuotasFetchedAt);
+    assert.equal(both.equitiesFetchedAt, stillBackedOff.equitiesFetchedAt);
+    assert.match(both.refreshErrors.serviceQuotas, /阿里云拒绝/);
+    assert.ok(!JSON.stringify(both).includes("Bad Request"));
+
+    // 再次满 30 分钟到期后两者全部恢复
+    now += 30 * 60_000;
+    failEquities = failService = false;
+    const recovered = await refresh([]);
+    assert.equal(recovered.serviceQuotaRetryAt, null);
+    assert.equal(serviceCalls, serviceCallsAfterBoot + 3);
+    assert.equal(recovered.equitiesFetchedAt, now);
+    assert.equal(recovered.serviceQuotasFetchedAt, now);
   } finally {
     for (const c of cleanups.reverse()) { try { c?.(); } catch {} }
     globalThis.fetch = prevFetch;

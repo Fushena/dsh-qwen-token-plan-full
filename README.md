@@ -46,7 +46,7 @@ A full-featured **Alibaba Cloud Bailian Qwen Token Plan** provider and entitleme
 dsh-qwen-token-plan-full
 ```
 
-DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.17`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.17`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
+DSH 会自动通过 npm / 国内 `npmmirror` 安装，支持安装前预览与内置一键检查更新。锁定版本可用 `dsh-qwen-token-plan-full@0.7.18`，也可回落粘贴 GitHub 地址（`github:Fushena/dsh-qwen-token-plan-full#v0.7.18`）或 Release `.tgz` 下载链接。开启 HMR 时刷新页面即生效，否则按宿主提示重启。
 
 **B. 命令行**
 
@@ -423,8 +423,7 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 - MCP 记账是**派发前乐观计数**（`tools.guard` 拿不到成功与否），失败调用也会先 +1；
   真实口径以控制台回源为准（默认 15 分钟新鲜度）。
 - MCP 生图暂不支持本地参考图（`referenceImage`）：带参考图时直接走模型 API。
-- **第①层「服务自带免费额度」与权益余额共用同一免 Cookie 授权**（阿里云 OAuth 或 AK/SK）。授权失效时
-  这一层显示为不可用并提示重试，第②层照常显示；`serviceQuotas:false` 可完全关掉这一层取数。
+- 服务试用额度与套餐权益分别查询。即使 OAuth 或 AK/SK 有效，服务试用额度接口也可能拒绝请求。此时可到[我的试用](https://billing-cost.console.aliyun.com/home/myfreetier)核对。设置 `serviceQuotas:false` 可关闭这一层取数。
 - 第①层的到期日是**账号级试用额度的终点**，与订阅周期无关；到期后该项自动判不可用，
   扣减层随之落到第②层或按量付费。
 
@@ -454,6 +453,12 @@ v0.5.1 起七项权益一一对应七个真实服务，实测全部 `connected`�
 测试使用本机已安装的 DeepSeek Harness 内置运行时与真实 `dsh-llm` 类，不访问网络、不读取个人凭据。其他安装路径可通过 `DSH_TEST_NODE` 和 `DSH_TEST_RUNTIME` 指定。
 
 真实联网验证需单独进行；正常测试不会运行图片或视频生成。
+
+## v0.7.18（2026-12-21，分开显示服务额度和套餐权益）
+
+- 分别显示两项查询的失败原因，保留成功数据，避免将服务试用额度查询失败误报为套餐权益失败。
+- 阿里云返回 Bad Request 时，暂停服务试用额度查询 30 分钟，套餐及权益照常同步。切换授权或站点后可重新查询。
+- 面板显示下次可查询时间及“我的试用”入口。上游仍可能拒绝工具试用余额查询，未获取的额度不会显示为零。
 
 ## v0.7.17（2026-12-20，模型目录同步与流式兼容性）
 
